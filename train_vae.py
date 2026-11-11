@@ -1,0 +1,155 @@
+"""Train the VAE on collected play frames. Settings live in config.yaml."""
+
+import argparse
+from datetime import datetime
+from pathlib import Path
+import random
+
+from PIL import Image
+import torch
+from torch.utils.data import DataLoader
+from torch.utils.tensorboard import SummaryWriter
+
+from load_data import PlayDataset
+from vae_model import Encoder, Decoder, VAE
+from utils import get_config
+
+
+def run_epoch(model, loader, device, beta, optimizer=None, max_batches=None):
+    training = optimizer is not None
+    model.train(training)
+    totals = torch.zeros(3, device=device)
+    count = 0
+
+    with torch.set_grad_enabled(training):
+        for batch_index, images in enumerate(loader):
+            if max_batches is not None and batch_index >= max_batches:
+                break
+            images = images.to(device)
+            mean, log_var, reconstructed = model(images)
+            if not training:
+                # Decode the mean for a repeatable validation reconstruction.
+                reconstructed = model.decoder(mean)
+            reconstruction = model.reconstruction_loss(images, reconstructed)
+            kl = model.kl_loss(mean, log_var)
+            loss = reconstruction + beta * kl
+            if not torch.isfinite(loss):
+                raise RuntimeError('Non-finite VAE loss; check the inputs and learning rate')
+
+            if training:
+                optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                optimizer.step()
+
+            batch_size = len(images)
+            totals += torch.stack([loss.detach(), reconstruction.detach(), kl.detach()]) * batch_size
+            count += batch_size
+
+    return (totals / count).tolist()
+
+
+def save_reconstructions(model, images, device, path):
+    """Save rows of original (left) and reconstructed (right) images."""
+    model.eval()
+    with torch.no_grad():
+        images = images[:4].to(device)
+        mean, _, _ = model.encoder(images)
+        reconstructed = model.decoder(mean).clamp(0, 1)
+        rows = torch.cat([images, reconstructed], dim=3)
+        grid = torch.cat(list(rows), dim=1)
+        pixels = (grid.permute(1, 2, 0).cpu() * 255).round().byte().numpy()
+    Image.fromarray(pixels).save(path)
+    return grid.cpu()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--config', default=str(Path(__file__).with_name('config.yaml')))
+    parser.add_argument('--epochs', type=int, help='override config epochs')
+    parser.add_argument('--device', help='cpu, cuda, etc.; default: auto-detect')
+    parser.add_argument('--output-dir', type=Path)
+    parser.add_argument('--max-batches', type=int, help='limit batches per epoch for a quick test')
+    args = parser.parse_args()
+    config = get_config(args.config)['vae']
+    settings = config['train']
+    epochs = args.epochs if args.epochs is not None else settings['epochs']
+    if epochs <= 0 or (args.max_batches is not None and args.max_batches <= 0):
+        parser.error('epochs and max-batches must be positive')
+    seed = settings.get('seed', 42)
+    torch.manual_seed(seed)
+    device = torch.device(args.device or ('cuda' if torch.cuda.is_available() else 'cpu'))
+    output_dir = args.output_dir or Path(settings['output_dir'])
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # Split entire episodes so neighboring frames never leak into validation.
+    files = sorted(Path(settings['data_dir']).rglob('episode_*.npz'))
+    if len(files) < 2:
+        parser.error('Collect at least two episodes for training and validation')
+    fraction = settings.get('val_fraction', 0.2)
+    if not 0 < fraction < 1:
+        parser.error('val_fraction must be between 0 and 1')
+    random.Random(seed).shuffle(files)
+    val_count = min(len(files) - 1, max(1, int(len(files) * fraction)))
+    val_files, train_files = files[:val_count], files[val_count:]
+    train_data = PlayDataset(camera=settings['camera'], files=train_files)
+    val_data = PlayDataset(camera=settings['camera'], files=val_files)
+    train_loader = DataLoader(train_data, batch_size=settings['batch_size'], shuffle=True)
+    val_loader = DataLoader(val_data, batch_size=settings['batch_size'])
+
+    model_config = config['model']
+    model_args = (model_config['depth'], model_config['image_size'],
+                  model_config['latent_dim'], model_config['activation'])
+    expected_shape = (model_config['image_size'], model_config['image_size'], 3)
+    if tuple(train_data.frames.shape[1:]) != expected_shape or tuple(val_data.frames.shape[1:]) != expected_shape:
+        parser.error('Collected image size must match model.image_size in config.yaml')
+    model = VAE(Encoder(*model_args), Decoder(*model_args)).to(device)
+    if settings['optimizer'] != 'AdamW':
+        parser.error('This training script supports AdamW')
+    optimizer = torch.optim.AdamW(model.parameters(), lr=settings['lr'])
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer, mode='min', factor=0.5, patience=3)
+    beta = settings['beta']
+    preview_images = next(iter(val_loader))
+    best_loss = float('inf')
+    print(f'Device: {device}; train: {len(train_data)} frames; validation: {len(val_data)} frames', flush=True)
+    print(f"Total Model Params: {sum(p.numel() for p in model.parameters())} ")
+    log_dir = output_dir / 'tensorboard' / datetime.now().strftime('%Y%m%d-%H%M%S-%f')
+    print(f'TensorBoard logs: {log_dir.resolve()}', flush=True)
+    # The context manager flushes and closes the writer even if training fails.
+    with SummaryWriter(log_dir=str(log_dir)) as writer:
+        for epoch in range(1, epochs + 1):
+            train_loss, train_mse, train_kl = run_epoch(
+                model, train_loader, device, beta, optimizer, args.max_batches)
+            val_loss, val_mse, val_kl = run_epoch(
+                model, val_loader, device, beta, max_batches=args.max_batches)
+            scheduler.step(val_loss)
+            lr = optimizer.param_groups[0]['lr']
+            print(f'Epoch {epoch}/{epochs} | train loss={train_loss:.5f} mse={train_mse:.5f} kl={train_kl:.5f}'
+                  f' | val loss={val_loss:.5f} mse={val_mse:.5f} kl={val_kl:.5f}'
+                  f' | lr={lr:.2e}', flush=True)
+
+            for split, metrics in [('train', (train_loss, train_mse, train_kl)),
+                                   ('val', (val_loss, val_mse, val_kl))]:
+                for name, value in zip(('loss', 'mse', 'kl'), metrics):
+                    writer.add_scalar(f'{name}/{split}', value, epoch)
+            writer.add_scalar('learning_rate', lr, epoch)
+
+            checkpoint = {
+                'epoch': epoch, 'config': config, 'model_state_dict': model.state_dict(),
+                'optimizer_state_dict': optimizer.state_dict(),
+                'scheduler_state_dict': scheduler.state_dict(), 'val_loss': val_loss,
+                'train_files': [str(path) for path in train_files],
+                'val_files': [str(path) for path in val_files],
+            }
+            torch.save(checkpoint, output_dir / 'last.pt')
+            if val_loss < best_loss:
+                best_loss = val_loss
+                torch.save(checkpoint, output_dir / 'best.pt')
+            grid = save_reconstructions(model, preview_images, device, output_dir / 'reconstructions.png')
+            writer.add_image('validation/original_left_reconstruction_right', grid, epoch)
+            writer.flush()
+    print(f'Saved checkpoints and reconstruction preview to {output_dir.resolve()}')
+
+
+if __name__ == '__main__':
+    main()

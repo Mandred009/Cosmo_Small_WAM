@@ -1,0 +1,20 @@
+# Model training, data loading, and TensorBoard.
+torch>=2.0
+numpy>=1.26,<2
+Pillow
+h5py
+pyyaml
+tensorboard
+
+# LIBERO simulation, rendering, and video recording.
+# Install LIBERO itself from its source checkout (see README.md).
+robosuite==1.4.1
+mujoco==3.2.3
+opencv-python>=4.8,<4.12
+matplotlib
+bddl==1.0.1
+future
+easydict
+cloudpickle
+gym==0.25.2
+imageio[ffmpeg]

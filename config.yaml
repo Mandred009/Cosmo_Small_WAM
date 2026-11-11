@@ -1,0 +1,57 @@
+vae:
+  model:
+    name: "VAE"
+    image_backbone: null
+    image_size: 256
+    latent_dim: 64  # Channels in the spatial latent map.
+    depth: 4
+    activation: "relu"
+  train:
+    lr: 1.0e-4
+    optimizer: "AdamW"
+    batch_size: 4
+    epochs: 10
+    data_dir: "data/random_play"
+    camera: "agentview_rgb"
+    beta: 0.001
+    val_fraction: 0.2
+    seed: 42
+    output_dir: "runs/vae"
+dit:
+  model:
+    d_model: 256
+    heads: 4
+    seq_len: 64  # (16 / patch_size)^2 tokens per frame.
+    dropout: 0.0
+    no_dit_blocks: 4
+    in_channels_z: 64  # Must match vae.model.latent_dim.
+    patch_size: 2
+    num_timesteps: 1000  # Discrete diffusion timesteps, not video frames.
+    num_labels: 1  # Single-task experiment; use label ID 0.
+  diffusion:
+    noise_schedule: "linear"
+    beta_start: 1.0e-4
+    beta_end: 0.02
+    prediction_type: "epsilon"  # Predict the Gaussian noise added to the latent.
+  train:
+    lr: 1.0e-4
+    optimizer: "AdamW"
+    weight_decay: 0.01
+    batch_size: 4
+    epochs: 10
+    data_dir: "data/random_play"
+    camera: "agentview_rgb"
+    vae_checkpoint: "runs/vae_spatial/best.pt"  # Spatial VAE; older runs/vae weights used a vector bottleneck.
+    freeze_vae: true
+    normalize_latents: true  # Fit statistics on training latents; save for sampling.
+    label_id: 0
+    val_fraction: 0.2  # Split by episode, as in VAE training.
+    seed: 42
+    output_dir: "runs/dit"
+wam:
+  model:
+    history_size: 4
+    no_actions: 7
+    proprio_obs_len: 8  # Seven joint positions + gripper opening width (sum of absolute finger positions).
+  train:
+    output_dir: "runs/wm"  # Other training/diffusion settings inherit from dit.

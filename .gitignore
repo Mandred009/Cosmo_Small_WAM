@@ -1,0 +1,15 @@
+__pycache__/
+.venv/
+.venv-libero/
+.aws/
+.codex/
+.agents/
+.env
+.env.*
+!.env.example
+.libero/
+.cache/
+videos/
+data/random_play/
+runs/
+data/
