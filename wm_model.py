@@ -21,6 +21,23 @@ class HistoryEncoder(nn.Module):
         x = self.hist_encoder(x)
         return x
 
+class SinusoidalTimeEmbedding(nn.Module):
+    """DiT-style timestep embedding: fixed sinusoidal features, then a learned MLP.
+    Nearby timesteps get similar features, so they share what they learn."""
+    def __init__(self, d_model:int, freq_dim:int=256, max_period:float=10000.0):
+        super().__init__()
+        half = freq_dim // 2
+        self.register_buffer('freqs', torch.exp(-math.log(max_period) * torch.arange(half) / half))
+        self.mlp = nn.Sequential(
+            nn.Linear(freq_dim, d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, d_model)
+        )
+
+    def forward(self, t):
+        args = t.float()[:, None] * self.freqs[None]
+        return self.mlp(torch.cat([torch.cos(args), torch.sin(args)], dim=-1))
+
 class PatchEmbedding(nn.Module):
     def __init__(self, in_channels:int, d_model:int, patch_size:int=2):
         super().__init__()
@@ -63,10 +80,17 @@ class PositionEncoding(nn.Module):
 
 class LatentDiT(nn.Module):
     def __init__(self, d_model:int, heads:int, seq_len:int, dropout:float, no_dit_blocks:int, in_channels_z:int, 
-                 patch_size:int, num_timesteps:int, num_labels:int, no_actions:int, obs_len:int, history_len:int):
+                 patch_size:int, num_timesteps:int, num_labels:int, no_actions:int, obs_len:int, history_len:int,
+                 time_embedding:str='learned', history_noise:bool=False):
         super().__init__()
         self.pe = PositionEncoding(d_model, seq_len)
-        self.time_embedding = nn.Embedding(num_timesteps, d_model)
+        # 'learned' keeps one free row per timestep (exp001-exp004); 'sinusoidal' is DiT's.
+        if time_embedding == 'learned':
+            self.time_embedding = nn.Embedding(num_timesteps, d_model)
+        elif time_embedding == 'sinusoidal':
+            self.time_embedding = SinusoidalTimeEmbedding(d_model)
+        else:
+            raise ValueError(f'Unknown time_embedding: {time_embedding}')
         self.label_embedding = nn.Embedding(num_labels, d_model)
         self.patch_embedding = PatchEmbedding(2*in_channels_z,d_model,patch_size)
 
@@ -94,8 +118,10 @@ class LatentDiT(nn.Module):
         )
 
         self.history_encoder = HistoryEncoder(history_len,in_channels_z)
+        # Noise level added to the history (noise augmentation), embedded like a timestep.
+        self.history_noise_embedding = SinusoidalTimeEmbedding(d_model) if history_noise else None
 
-    def forward(self, z, ts, l, h, a, o):
+    def forward(self, z, ts, l, h, a, o, hn=None):
         B, C, H, W = z.shape
         p = self.patch_embedding.proj.kernel_size[0]
         assert H % p == 0 and W % p == 0, 'Latent dimensions must be divisible by patch size'
@@ -108,6 +134,9 @@ class LatentDiT(nn.Module):
         act = self.action_encoder(a.flatten(1))
         obs = self.proprio_encoder(o)
         cond = time_step+label+act+obs
+        if self.history_noise_embedding is not None:
+            level = hn if hn is not None else torch.zeros(B, device=z.device)
+            cond = cond + self.history_noise_embedding(level * 1000)
 
         for block in self.Dit_backbone:
             z = block(z, cond)

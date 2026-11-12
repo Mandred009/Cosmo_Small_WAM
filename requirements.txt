@@ -5,6 +5,7 @@ Pillow
 h5py
 pyyaml
 tensorboard
+pyarrow<20  # convert_libero.py; 20+ requires NumPy 2.
 
 # LIBERO simulation, rendering, and video recording.
 # Install LIBERO itself from its source checkout (see README.md).

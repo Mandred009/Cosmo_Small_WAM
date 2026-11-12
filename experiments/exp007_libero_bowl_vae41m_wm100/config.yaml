@@ -1,0 +1,67 @@
+# exp007: copied from exp006; changed lines are marked "# EXP" (later experiments say which).
+vae:
+  model:
+    name: "VAE"
+    image_backbone: null
+    image_size: 256
+    latent_dim: 64  # Channels in the spatial latent map.
+    depth: 4
+    width: 128  # EXP (exp007): was 32 (fixed in code before exp007); ~41.4M-param VAE
+    res_blocks: 2  # EXP (exp007): was 0
+    activation: "relu"
+  train:
+    lr: 1.0e-4
+    optimizer: "AdamW"
+    batch_size: 16  # EXP: was 4
+    epochs: 100  # EXP (exp007): was 50 in exp004, 30 in exp001-003, 10 in base
+    data_dir: "data/libero_demos/put_the_bowl_on_the_plate"  # EXP: one LIBERO task
+    camera: "agentview_rgb"
+    beta: 1.0e-6  # EXP (exp002): was 0.001, which collapsed the VAE in exp001
+    val_fraction: 0.2
+    seed: 42
+    output_dir: "runs/exp007_libero_bowl_vae41m_wm100/vae"  # EXP (exp007): VAE retrained here
+dit:
+  model:
+    d_model: 512  # EXP (exp005): was 256; ~48.6M-param world model
+    heads: 8  # EXP (exp005): was 4; head size stays 64
+    seq_len: 64  # (16 / patch_size)^2 tokens per frame.
+    dropout: 0.0
+    no_dit_blocks: 10  # EXP (exp005): was 4
+    in_channels_z: 64  # Must match vae.model.latent_dim.
+    patch_size: 2
+    num_timesteps: 1000  # Discrete diffusion timesteps, not video frames.
+    num_labels: 1  # Single-task experiment; use label ID 0.
+  diffusion:
+    noise_schedule: "linear"
+    beta_start: 1.0e-4
+    beta_end: 0.02
+    prediction_type: "epsilon"  # Predict the Gaussian noise added to the latent.
+  train:
+    lr: 1.0e-4
+    optimizer: "AdamW"
+    weight_decay: 0.01
+    batch_size: 16  # EXP: was 4 (DiT/WM)
+    epochs: 100  # EXP (exp007): was 50 in exp004-006 (DiT/WM)
+    data_dir: "data/libero_demos/put_the_bowl_on_the_plate"  # EXP: one LIBERO task
+    camera: "agentview_rgb"
+    vae_checkpoint: "runs/exp007_libero_bowl_vae41m_wm100/vae/best.pt"  # EXP (exp007): this experiment's VAE
+    freeze_vae: true
+    normalize_latents: true  # Fit statistics on training latents; save for sampling.
+    label_id: 0
+    val_fraction: 0.2  # Split by episode, as in VAE training.
+    seed: 42
+    output_dir: "runs/exp007_libero_bowl_vae41m_wm100/dit"  # EXP: unused
+wam:
+  model:
+    history_size: 4
+    no_actions: 7
+    proprio_source: "eef_pose"  # EXP: demos have no joint positions
+    proprio_obs_len: 7  # EXP: eef position + axis-angle + gripper width
+    time_embedding: "sinusoidal"  # EXP (exp005): was a learned row per timestep
+  train:
+    output_dir: "runs/exp007_libero_bowl_vae41m_wm100/wm"  # EXP; other training/diffusion settings inherit from dit.
+    preview_every: 1  # Epochs between sampled next-frame previews in TensorBoard.
+    preview_samples: 4  # Fixed windows per split shown in each preview.
+    sample_steps: 50  # DDIM steps used for previews.
+    latent_source: "mean"  # EXP (exp003): posterior samples were noise in exp002
+    ema_decay: 0.999  # EXP (exp006): was no EMA; ~1000-step average (~4.4 epochs)

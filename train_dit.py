@@ -3,7 +3,6 @@
 import argparse
 from datetime import datetime
 from pathlib import Path
-import random
 
 import torch
 import torch.nn.functional as F
@@ -12,8 +11,8 @@ from torch.utils.tensorboard import SummaryWriter
 
 from dit_model import LatentDiT
 from load_data import PlayDataset
-from utils import get_config
-from vae_model import Encoder, Decoder, VAE
+from utils import get_config, split_episodes
+from vae_model import build_vae
 
 
 def encode_frames(vae, files, settings, device, max_batches):
@@ -88,9 +87,7 @@ def main():
     if checkpoint['model_state_dict']['encoder.mean.weight'].ndim != 4:
         parser.error('VAE checkpoint uses the old vector bottleneck. Train a spatial VAE first with train_vae.py.')
     vae_config = checkpoint['config']['model']
-    model_args = (vae_config['depth'], vae_config['image_size'],
-                  vae_config['latent_dim'], vae_config['activation'])
-    vae = VAE(Encoder(*model_args), Decoder(*model_args)).to(device)
+    vae = build_vae(vae_config).to(device)
     vae.load_state_dict(checkpoint['model_state_dict'])
     vae.eval().requires_grad_(False)
     del checkpoint
@@ -99,9 +96,7 @@ def main():
     files = sorted(Path(settings['data_dir']).rglob('episode_*.npz'))
     if len(files) < 2 or not 0 < settings['val_fraction'] < 1:
         parser.error('Need at least two episodes and val_fraction between 0 and 1')
-    random.Random(seed).shuffle(files)
-    val_count = min(len(files) - 1, max(1, int(len(files) * settings['val_fraction'])))
-    val_files, train_files = files[:val_count], files[val_count:]
+    train_files, val_files = split_episodes(files, settings['val_fraction'], seed)
     print(f'Encoding frames on {device} with frozen VAE...', flush=True)
     train_z = encode_frames(vae, train_files, settings, device, args.max_batches)
     val_z = encode_frames(vae, val_files, settings, device, args.max_batches)

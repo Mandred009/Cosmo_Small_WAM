@@ -5,6 +5,8 @@ vae:
     image_size: 256
     latent_dim: 64  # Channels in the spatial latent map.
     depth: 4
+    width: 32  # Channels added per level (32, 64, 96, 128 at depth 4).
+    res_blocks: 0  # Residual 3x3 conv blocks at each resolution, in encoder and decoder.
     activation: "relu"
   train:
     lr: 1.0e-4
@@ -17,6 +19,8 @@ vae:
     val_fraction: 0.2
     seed: 42
     output_dir: "runs/vae"
+    val_dir: null  # If set, validate on this directory's held-out episodes and train on all others.
+    frame_stride: 1  # Keep every Nth training frame; consecutive frames are nearly identical.
 dit:
   model:
     d_model: 256
@@ -52,6 +56,16 @@ wam:
   model:
     history_size: 4
     no_actions: 7
+    proprio_source: "joint_pos"  # Or "eef_pose" (eef_pos + axis-angle) for data without joints.
     proprio_obs_len: 8  # Seven joint positions + gripper opening width (sum of absolute finger positions).
+    time_embedding: "learned"  # "learned" (one row per timestep) or "sinusoidal" (DiT: sin/cos + MLP).
   train:
     output_dir: "runs/wm"  # Other training/diffusion settings inherit from dit.
+    latent_source: "sample"  # Encode frames as posterior "sample" or deterministic "mean".
+    ema_decay: 0.0  # EMA of world-model weights for eval/sampling/checkpoints; 0 disables.
+    history_noise_max: 0.0  # Train with history noise of std U(0, max), embedded as conditioning; 0 disables.
+    history_noise_infer: 0.0  # History noise std used when sampling (previews, rollouts).
+    history_dropout: 0.0  # Probability of zeroing each history frame during training.
+    preview_every: 1  # Epochs between sampled next-frame previews in TensorBoard.
+    preview_samples: 4  # Fixed windows per split shown in each preview.
+    sample_steps: 50  # DDIM steps used for previews.

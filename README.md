@@ -45,6 +45,10 @@ No policy server or downloaded demonstrations are needed to collect random play.
 | --- | --- |
 | `config.yaml` | VAE, DiT, diffusion, and world-model settings |
 | `play_libero.py` | View simulation, collect random play, or replay demos |
+| `convert_libero.py` | Convert LIBERO demos to episode files |
+| `diffusion.py` | DDIM sampling used for world-model previews |
+| `eval_rollout.py` | Closed-loop (autoregressive) rollout evaluation of a trained world model |
+| `experiment.md`, `experiments/` | Experiment guideline, per-experiment configs and notes |
 | `load_data.py` | Load episode images as tensors for VAE training |
 | `vae_model.py`, `train_vae.py` | Spatial VAE and reconstruction/KL training |
 | `dit_model.py`, `train_dit.py` | Single-frame latent diffusion baseline |
@@ -157,6 +161,30 @@ images = torch.from_numpy(frames).permute(0, 3, 1, 2).float() / 255.0
 
 Hold out whole episodes for validation. Random motion is intended for testing
 the data/training pipeline and does not guarantee diverse object interactions.
+
+## Convert LIBERO demonstrations
+
+`convert_libero.py` reads the openpi LeRobot dataset `physical-intelligence/libero`
+(1693 demos, 40 tasks, 256px) from the Hugging Face cache, or from `--src`, and writes
+one task's episodes in the format above. It requires `pyarrow`.
+
+```bash
+python convert_libero.py --list-tasks
+python convert_libero.py --task 10        # "put the bowl on the plate", 49 episodes
+```
+
+Training on the converted demos is set up as experiment exp001; see `experiment.md`.
+
+Differences from random play:
+
+- No `joint_pos` or `states`: the dataset stores end-effector pose. Set `wam.model.proprio_source: eef_pose` in the experiment config; the state is then eef position, axis-angle
+  and gripper width (7 values). `eef_quat` is reconstructed from the stored axis-angle.
+- Frames are mirrored horizontally to undo the dataset's 180-degree rotation, matching
+  `play_libero.py`. Pass `--keep-orientation` to keep the dataset's orientation.
+- The dataset records at 10 Hz with no-op actions removed; random play uses 20 Hz.
+  Actions are the same OSC_POSE controller inputs.
+- N recorded rows give N observations and N-1 actions; the last transition is marked
+  `truncated` and no episode is marked `done`.
 
 ## Load frames for VAE training
 

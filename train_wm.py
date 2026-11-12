@@ -1,19 +1,22 @@
 """Train next-frame diffusion conditioned on clean history, actions and robot state."""
 
 import argparse
+import copy
 from datetime import datetime
 from pathlib import Path
-import random
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 from torch.utils.tensorboard import SummaryWriter
+from PIL import Image
+
+from diffusion import ddim_sample
 
 from wm_model import LatentDiT
-from utils import get_config
-from vae_model import Encoder, Decoder, VAE
+from utils import get_config, quat2axisangle, count_params, write_run_info, split_episodes
+from vae_model import build_vae
 
 
 class WorldModelDataset(Dataset):
@@ -35,10 +38,14 @@ class WorldModelDataset(Dataset):
                     transitions = min(transitions, remaining + history_len - 1)
                 frames = data[settings['camera']][:transitions + 1]
                 actions = torch.from_numpy(data['actions'][:transitions].copy()).float()
-                joints = data['joint_pos'][:transitions + 1]
+                if settings['proprio_source'] == 'joint_pos':
+                    arm = data['joint_pos'][:transitions + 1]
+                else:  # eef_pose: position + axis-angle, as in the openpi LIBERO state.
+                    arm = np.concatenate([data['eef_pos'][:transitions + 1],
+                                          quat2axisangle(data['eef_quat'][:transitions + 1])], axis=-1)
                 # Finger joints have opposite signs; their signed mean cancels.
                 gripper = np.abs(data['gripper_qpos'][:transitions + 1]).sum(axis=-1, keepdims=True)
-                proprio = torch.from_numpy(np.concatenate([joints, gripper], axis=-1)).float()
+                proprio = torch.from_numpy(np.concatenate([arm, gripper], axis=-1)).float()
                 ends = data['dones'][:transitions] | data['truncated'][:transitions]
             if len(frames) != transitions + 1 or len(proprio) != len(frames):
                 raise ValueError(f'{path}: need T actions and T+1 observations/states')
@@ -52,8 +59,9 @@ class WorldModelDataset(Dataset):
                 for start in range(0, len(frames), settings['batch_size']):
                     images = torch.from_numpy(frames[start:start + settings['batch_size']].copy())
                     images = images.permute(0, 3, 1, 2).float().to(device) / 255
-                    _, _, z = vae.encoder(images)
-                    latents.append(z.cpu())
+                    mean, _, sample = vae.encoder(images)
+                    # The mean is deterministic; samples add noise in every inactive latent channel.
+                    latents.append((mean if settings['latent_source'] == 'mean' else sample).cpu())
             episode_index = len(self.episodes)
             self.episodes.append({'z': torch.cat(latents), 'actions': actions, 'proprio': proprio})
             self.files.append(str(path))
@@ -73,7 +81,28 @@ class WorldModelDataset(Dataset):
                 episode['actions'][start:end], episode['proprio'][end - 1])
 
 
-def run_epoch(model, loader, alpha_bars, device, label_id, seed, optimizer=None):
+def noise_history(history, level, generator=None):
+    """Add Gaussian noise with a per-sample std `level` [B] to normalized history latents."""
+    noise = torch.randn(history.shape, device=history.device, generator=generator)
+    return history + level.view(-1, 1, 1, 1, 1) * noise
+
+
+def augment_history(history, settings):
+    """Training-time history corruption; returns the history and its noise level."""
+    batch = len(history)
+    if settings.get('history_dropout', 0) > 0:
+        # Replace whole history frames with zeros (the mean latent) independently.
+        dropped = torch.rand(batch, history.shape[1], 1, 1, 1, device=history.device) < settings['history_dropout']
+        history = history.masked_fill(dropped, 0.0)
+    level = torch.zeros(batch, device=history.device)
+    if settings.get('history_noise_max', 0) > 0:
+        level = torch.rand(batch, device=history.device) * settings['history_noise_max']
+        history = noise_history(history, level)
+    return history, level
+
+
+def run_epoch(model, loader, alpha_bars, device, label_id, seed, optimizer=None, ema=None, ema_decay=0.0,
+              settings=None):
     training = optimizer is not None
     model.train(training)
     # Use the same validation noise/timesteps each epoch for comparable losses.
@@ -89,8 +118,11 @@ def run_epoch(model, loader, alpha_bars, device, label_id, seed, optimizer=None)
             alpha_bar = alpha_bars[t].view(batch, 1, 1, 1)
             zt = alpha_bar.sqrt() * z0 + (1 - alpha_bar).sqrt() * noise
             labels = torch.full((batch,), label_id, dtype=torch.long, device=device)
-            # Only the target is noised; history remains clean.
-            predicted_noise = model(zt, t, labels, history, actions, proprio)
+            # Training may corrupt the history (noise/dropout); validation keeps it clean.
+            level = torch.zeros(batch, device=device)
+            if training and settings is not None:
+                history, level = augment_history(history, settings)
+            predicted_noise = model(zt, t, labels, history, actions, proprio, level)
             loss = F.mse_loss(predicted_noise, noise)
             if not torch.isfinite(loss):
                 raise RuntimeError('Non-finite diffusion loss')
@@ -98,9 +130,40 @@ def run_epoch(model, loader, alpha_bars, device, label_id, seed, optimizer=None)
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 optimizer.step()
+                if ema is not None:
+                    with torch.no_grad():
+                        for averaged, current in zip(ema.parameters(), model.parameters()):
+                            averaged.lerp_(current, 1 - ema_decay)
             total += loss.item() * batch
             count += batch
     return total / count
+
+
+def log_predictions(model, vae, data, alpha_bars, settings, latent_stats, seed, writer, tag, epoch, path):
+    """Sample next frames for fixed windows; each row is decoded history | target | prediction."""
+    device = alpha_bars.device
+    indices = torch.linspace(0, len(data) - 1, min(settings['preview_samples'], len(data))).long().tolist()
+    z0, history, actions, proprio = [torch.stack(v).to(device) for v in zip(*(data[i] for i in indices))]
+    labels = torch.full((len(z0),), settings['label_id'], dtype=torch.long, device=device)
+    model.eval()
+    # A fixed seed keeps the starting noise identical across epochs.
+    generator = torch.Generator(device=device).manual_seed(seed)
+    # Use the inference-time history noise, as a rollout would.
+    level = torch.full((len(z0),), settings.get('history_noise_infer', 0.0), device=device)
+    history_in = noise_history(history, level, generator) if level.any() else history
+    predicted = ddim_sample(model, z0.shape, alpha_bars, settings['sample_steps'], generator,
+                            l=labels, h=history_in, a=actions, o=proprio, hn=level)
+    mean, std = [value.to(device) for value in latent_stats]
+    with torch.no_grad():
+        frames = [vae.decoder(z * std + mean).clamp(0, 1)
+                  for z in [*history.unbind(1), z0, predicted]]
+    target, prediction, last = frames[-2], frames[-1], frames[-3]
+    # Copying the last history frame is the no-motion baseline the model must beat.
+    writer.add_scalar(f'preview_pixel_mse/{tag}', F.mse_loss(prediction, target).item(), epoch)
+    writer.add_scalar(f'preview_pixel_mse_copy_last/{tag}', F.mse_loss(last, target).item(), epoch)
+    grid = torch.cat([torch.cat(row, dim=2) for row in zip(*frames)], dim=1).cpu()
+    writer.add_image(f'{tag}/history_target_prediction', grid, epoch)
+    Image.fromarray((grid.permute(1, 2, 0) * 255).round().byte().numpy()).save(path)
 
 
 def main():
@@ -117,9 +180,12 @@ def main():
     # Reuse DiT defaults; world-model settings can override diffusion/training.
     config = {
         'model': {**base['model'], 'history_len': wm['model']['history_size'],
-                  'no_actions': wm['model']['no_actions'], 'obs_len': wm['model']['proprio_obs_len']},
+                  'no_actions': wm['model']['no_actions'], 'obs_len': wm['model']['proprio_obs_len'],
+                  'time_embedding': wm['model'].get('time_embedding', 'learned'),
+                  'history_noise': wm.get('train', {}).get('history_noise_max', 0) > 0},
         'diffusion': {**base['diffusion'], **wm.get('diffusion', {})},
-        'train': {**base['train'], 'output_dir': 'runs/wm', **wm.get('train', {})},
+        'train': {**base['train'], 'output_dir': 'runs/wm', **wm.get('train', {}),
+                  'proprio_source': wm['model'].get('proprio_source', 'joint_pos')},
     }
     settings, diffusion = config['train'], config['diffusion']
     epochs = args.epochs if args.epochs is not None else settings['epochs']
@@ -133,6 +199,17 @@ def main():
         parser.error('Noise schedule must satisfy 0 < beta_start < beta_end < 1')
     if not 0 <= settings['label_id'] < config['model']['num_labels']:
         parser.error('label_id must be within the model label table')
+    if not 0 <= settings.get('history_dropout', 0) < 1 or settings.get('history_noise_max', 0) < 0 \
+            or settings.get('history_noise_infer', 0) < 0:
+        parser.error('history_dropout must be in [0, 1); history noise levels must be >= 0')
+    if not 0 <= settings['ema_decay'] < 1:
+        parser.error('ema_decay must be in [0, 1); 0 disables EMA')
+    if settings['latent_source'] not in ('sample', 'mean'):
+        parser.error('latent_source must be sample or mean')
+    if settings['proprio_source'] not in ('joint_pos', 'eef_pose'):
+        parser.error('proprio_source must be joint_pos or eef_pose')
+    if settings['sample_steps'] <= 0 or settings['preview_samples'] <= 0 or settings['preview_every'] <= 0:
+        parser.error('sample_steps, preview_samples and preview_every must be positive')
     if config['model']['history_len'] <= 0:
         parser.error('history_size must be positive')
     seed = settings['seed']
@@ -143,9 +220,7 @@ def main():
     if checkpoint['model_state_dict']['encoder.mean.weight'].ndim != 4:
         parser.error('VAE checkpoint uses the old vector bottleneck. Train a spatial VAE first with train_vae.py.')
     vae_config = checkpoint['config']['model']
-    model_args = (vae_config['depth'], vae_config['image_size'],
-                  vae_config['latent_dim'], vae_config['activation'])
-    vae = VAE(Encoder(*model_args), Decoder(*model_args)).to(device)
+    vae = build_vae(vae_config).to(device)
     vae.load_state_dict(checkpoint['model_state_dict'])
     vae.eval().requires_grad_(False)
     del checkpoint
@@ -154,15 +229,12 @@ def main():
     files = sorted(Path(settings['data_dir']).rglob('episode_*.npz'))
     if len(files) < 2 or not 0 < settings['val_fraction'] < 1:
         parser.error('Need at least two episodes and val_fraction between 0 and 1')
-    random.Random(seed).shuffle(files)
-    val_count = min(len(files) - 1, max(1, int(len(files) * settings['val_fraction'])))
-    val_files, train_files = files[:val_count], files[val_count:]
+    train_files, val_files = split_episodes(files, settings['val_fraction'], seed)
     print(f'Encoding episode histories on {device} with frozen VAE...', flush=True)
     max_windows = None if args.max_batches is None else args.max_batches * settings['batch_size']
     history_len = config['model']['history_len']
     train_data = WorldModelDataset(vae, train_files, settings, history_len, device, max_windows)
     val_data = WorldModelDataset(vae, val_files, settings, history_len, device, max_windows)
-    del vae
     channels, height, width = train_data.episodes[0]['z'].shape[1:]
     model_config = config['model']
     p = model_config['patch_size']
@@ -176,7 +248,8 @@ def main():
         if episode['actions'].shape[1:] != (model_config['no_actions'],):
             parser.error('no_actions must match the saved action dimension')
         if episode['proprio'].shape[1:] != (model_config['obs_len'],):
-            parser.error('proprio_obs_len must match joint_pos plus gripper opening width (8 for Panda)')
+            parser.error('proprio_obs_len must match the arm state plus gripper width '
+                         '(8 for Panda joint_pos, 7 for eef_pose)')
 
     # Fit one global mean/std on training latents only; reuse for validation/sampling.
     latent_mean, latent_std = torch.tensor(0.0), torch.tensor(1.0)
@@ -193,7 +266,12 @@ def main():
     print(f'Windows: train={len(train_data)}, val={len(val_data)}; history={history_len}; latent={(channels, height, width)}', flush=True)
 
     model = LatentDiT(**model_config).to(device)
-    print(f"Total Model Params: {sum(p.numel() for p in model.parameters())}")
+    # EMA weights are used for validation, previews and saved checkpoints; raw weights train.
+    ema_decay = settings['ema_decay']
+    ema = copy.deepcopy(model).eval().requires_grad_(False) if ema_decay > 0 else None
+    eval_model = ema if ema is not None else model
+    params = {'world_model': count_params(model), 'vae_frozen': count_params(vae)}
+    print(f"World model params: {params['world_model']}")
     optimizer = torch.optim.AdamW(model.parameters(), lr=settings['lr'], weight_decay=settings['weight_decay'])
     betas = torch.linspace(diffusion['beta_start'], diffusion['beta_end'],
                            model_config['num_timesteps'], device=device)
@@ -203,28 +281,44 @@ def main():
     log_dir = output_dir / 'tensorboard' / datetime.now().strftime('%Y%m%d-%H%M%S-%f')
     best_loss = float('inf')
     with SummaryWriter(str(log_dir)) as writer:
+        write_run_info(output_dir, args.config, params, writer)
         for epoch in range(1, epochs + 1):
-            train_loss = run_epoch(model, train_loader, alpha_bars, device, settings['label_id'], seed, optimizer)
-            val_loss = run_epoch(model, val_loader, alpha_bars, device, settings['label_id'], seed)
-            print(f'Epoch {epoch}/{epochs} | train noise MSE={train_loss:.5f} | val noise MSE={val_loss:.5f}', flush=True)
+            train_loss = run_epoch(model, train_loader, alpha_bars, device, settings['label_id'], seed,
+                                   optimizer, ema, ema_decay, settings)
+            val_loss = run_epoch(eval_model, val_loader, alpha_bars, device, settings['label_id'], seed)
+            message = f'Epoch {epoch}/{epochs} | train noise MSE={train_loss:.5f} | val noise MSE={val_loss:.5f}'
             writer.add_scalar('noise_mse/train', train_loss, epoch)
             writer.add_scalar('noise_mse/val', val_loss, epoch)
+            if ema is not None:
+                # The same validation pass on the raw weights shows what EMA adds.
+                raw_val_loss = run_epoch(model, val_loader, alpha_bars, device, settings['label_id'], seed)
+                writer.add_scalar('noise_mse/val_raw', raw_val_loss, epoch)
+                message += f' (EMA; raw {raw_val_loss:.5f})'
+            print(message, flush=True)
             writer.add_scalar('learning_rate', optimizer.param_groups[0]['lr'], epoch)
             checkpoint = {
-                'epoch': epoch, 'config': config, 'model_state_dict': model.state_dict(),
+                # model_state_dict holds the weights to sample with (EMA when enabled).
+                'epoch': epoch, 'config': config, 'model_state_dict': eval_model.state_dict(),
+                'raw_model_state_dict': model.state_dict() if ema is not None else None,
+                'ema_decay': ema_decay,
                 'optimizer_state_dict': optimizer.state_dict(), 'val_loss': val_loss,
                 'vae_checkpoint': str(vae_path.resolve()), 'vae_config': vae_config,
                 'latent_mean': latent_mean, 'latent_std': latent_std,
-                'latent_source': 'posterior_sample', 'betas': betas.cpu(),
+                'latent_source': f"posterior_{settings['latent_source']}", 'betas': betas.cpu(),
                 'train_files': train_data.files, 'val_files': val_data.files,
-                'proprio_fields': ['joint_pos', 'sum(abs(gripper_qpos))'],
+                'proprio_fields': (['joint_pos'] if settings['proprio_source'] == 'joint_pos'
+                                   else ['eef_pos', 'axisangle(eef_quat)']) + ['sum(abs(gripper_qpos))'],
                 'window_alignment': 'history=z[s:s+K], target=z[s+K], actions=a[s:s+K], proprio=o[s+K-1]',
-                'max_batches': args.max_batches,
+                'max_batches': args.max_batches, 'params': params,
             }
             torch.save(checkpoint, output_dir / 'last.pt')
             if val_loss < best_loss:
                 best_loss = val_loss
                 torch.save(checkpoint, output_dir / 'best.pt')
+            if epoch % settings['preview_every'] == 0 or epoch == epochs:
+                for tag, data in (('train', train_data), ('val', val_data)):
+                    log_predictions(eval_model, vae, data, alpha_bars, settings, (latent_mean, latent_std),
+                                    seed, writer, tag, epoch, output_dir / f'predictions_{tag}.png')
             writer.flush()
     print(f'Saved checkpoints and TensorBoard logs to {output_dir.resolve()}')
 

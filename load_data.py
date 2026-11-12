@@ -9,17 +9,18 @@ from torch.utils.data import DataLoader, Dataset
 
 
 class PlayDataset(Dataset):
-    def __init__(self, data_dir='data/random_play', camera='agentview_rgb', files=None):
+    def __init__(self, data_dir='data/random_play', camera='agentview_rgb', files=None, stride=1):
         files = sorted(Path(data_dir).rglob('episode_*.npz')) if files is None else list(files)
         if not files:
             raise FileNotFoundError(f'No episode files found in {data_dir}')
 
-        # Load each episode once. Keep uint8 images to save memory.
+        # Load each episode once, keeping every stride-th frame as uint8 to save memory.
         episodes = []
         for path in files:
             with np.load(path, allow_pickle=False) as episode:
-                episodes.append(torch.from_numpy(episode[camera]))
+                episodes.append(torch.from_numpy(episode[camera][::stride].copy()))
         self.frames = torch.cat(episodes, dim=0)
+        del episodes
 
     def __len__(self):
         return len(self.frames)
