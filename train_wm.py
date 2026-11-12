@@ -102,7 +102,7 @@ def augment_history(history, settings):
 
 
 def run_epoch(model, loader, alpha_bars, device, label_id, seed, optimizer=None, ema=None, ema_decay=0.0,
-              settings=None):
+              settings=None, prediction_type='epsilon'):
     training = optimizer is not None
     model.train(training)
     # Use the same validation noise/timesteps each epoch for comparable losses.
@@ -122,8 +122,10 @@ def run_epoch(model, loader, alpha_bars, device, label_id, seed, optimizer=None,
             level = torch.zeros(batch, device=device)
             if training and settings is not None:
                 history, level = augment_history(history, settings)
-            predicted_noise = model(zt, t, labels, history, actions, proprio, level)
-            loss = F.mse_loss(predicted_noise, noise)
+            prediction = model(zt, t, labels, history, actions, proprio, level)
+            # epsilon: predict the noise; v: predict sqrt(a)*noise - sqrt(1-a)*z0.
+            target = noise if prediction_type == 'epsilon' else alpha_bar.sqrt() * noise - (1 - alpha_bar).sqrt() * z0
+            loss = F.mse_loss(prediction, target)
             if not torch.isfinite(loss):
                 raise RuntimeError('Non-finite diffusion loss')
             if training:
@@ -139,7 +141,8 @@ def run_epoch(model, loader, alpha_bars, device, label_id, seed, optimizer=None,
     return total / count
 
 
-def log_predictions(model, vae, data, alpha_bars, settings, latent_stats, seed, writer, tag, epoch, path):
+def log_predictions(model, vae, data, alpha_bars, settings, latent_stats, seed, writer, tag, epoch, path,
+                    prediction_type='epsilon'):
     """Sample next frames for fixed windows; each row is decoded history | target | prediction."""
     device = alpha_bars.device
     indices = torch.linspace(0, len(data) - 1, min(settings['preview_samples'], len(data))).long().tolist()
@@ -152,7 +155,7 @@ def log_predictions(model, vae, data, alpha_bars, settings, latent_stats, seed, 
     level = torch.full((len(z0),), settings.get('history_noise_infer', 0.0), device=device)
     history_in = noise_history(history, level, generator) if level.any() else history
     predicted = ddim_sample(model, z0.shape, alpha_bars, settings['sample_steps'], generator,
-                            l=labels, h=history_in, a=actions, o=proprio, hn=level)
+                            prediction_type=prediction_type, l=labels, h=history_in, a=actions, o=proprio, hn=level)
     mean, std = [value.to(device) for value in latent_stats]
     with torch.no_grad():
         frames = [vae.decoder(z * std + mean).clamp(0, 1)
@@ -188,13 +191,15 @@ def main():
                   'proprio_source': wm['model'].get('proprio_source', 'joint_pos')},
     }
     settings, diffusion = config['train'], config['diffusion']
+    prediction_type = diffusion['prediction_type']
+    loss_name = 'noise_mse' if prediction_type == 'epsilon' else 'v_mse'
     epochs = args.epochs if args.epochs is not None else settings['epochs']
     if epochs <= 0 or settings['batch_size'] <= 0 or (args.max_batches is not None and args.max_batches <= 0):
         parser.error('epochs, batch_size and max-batches must be positive')
     if settings['optimizer'] != 'AdamW' or not settings['freeze_vae']:
         parser.error('This script uses AdamW and a frozen VAE')
-    if diffusion['noise_schedule'] != 'linear' or diffusion['prediction_type'] != 'epsilon':
-        parser.error('This script supports linear noise schedules and epsilon prediction')
+    if diffusion['noise_schedule'] != 'linear' or diffusion['prediction_type'] not in ('epsilon', 'v'):
+        parser.error('This script supports linear noise schedules and epsilon or v prediction')
     if not 0 < diffusion['beta_start'] < diffusion['beta_end'] < 1:
         parser.error('Noise schedule must satisfy 0 < beta_start < beta_end < 1')
     if not 0 <= settings['label_id'] < config['model']['num_labels']:
@@ -284,15 +289,17 @@ def main():
         write_run_info(output_dir, args.config, params, writer)
         for epoch in range(1, epochs + 1):
             train_loss = run_epoch(model, train_loader, alpha_bars, device, settings['label_id'], seed,
-                                   optimizer, ema, ema_decay, settings)
-            val_loss = run_epoch(eval_model, val_loader, alpha_bars, device, settings['label_id'], seed)
-            message = f'Epoch {epoch}/{epochs} | train noise MSE={train_loss:.5f} | val noise MSE={val_loss:.5f}'
-            writer.add_scalar('noise_mse/train', train_loss, epoch)
-            writer.add_scalar('noise_mse/val', val_loss, epoch)
+                                   optimizer, ema, ema_decay, settings, prediction_type)
+            val_loss = run_epoch(eval_model, val_loader, alpha_bars, device, settings['label_id'], seed,
+                                 prediction_type=prediction_type)
+            message = f'Epoch {epoch}/{epochs} | train {loss_name}={train_loss:.5f} | val {loss_name}={val_loss:.5f}'
+            writer.add_scalar(f'{loss_name}/train', train_loss, epoch)
+            writer.add_scalar(f'{loss_name}/val', val_loss, epoch)
             if ema is not None:
                 # The same validation pass on the raw weights shows what EMA adds.
-                raw_val_loss = run_epoch(model, val_loader, alpha_bars, device, settings['label_id'], seed)
-                writer.add_scalar('noise_mse/val_raw', raw_val_loss, epoch)
+                raw_val_loss = run_epoch(model, val_loader, alpha_bars, device, settings['label_id'], seed,
+                                         prediction_type=prediction_type)
+                writer.add_scalar(f'{loss_name}/val_raw', raw_val_loss, epoch)
                 message += f' (EMA; raw {raw_val_loss:.5f})'
             print(message, flush=True)
             writer.add_scalar('learning_rate', optimizer.param_groups[0]['lr'], epoch)
@@ -318,7 +325,7 @@ def main():
             if epoch % settings['preview_every'] == 0 or epoch == epochs:
                 for tag, data in (('train', train_data), ('val', val_data)):
                     log_predictions(eval_model, vae, data, alpha_bars, settings, (latent_mean, latent_std),
-                                    seed, writer, tag, epoch, output_dir / f'predictions_{tag}.png')
+                                    seed, writer, tag, epoch, output_dir / f'predictions_{tag}.png', prediction_type)
             writer.flush()
     print(f'Saved checkpoints and TensorBoard logs to {output_dir.resolve()}')
 

@@ -59,6 +59,7 @@ wam:
     proprio_source: "joint_pos"  # Or "eef_pose" (eef_pos + axis-angle) for data without joints.
     proprio_obs_len: 8  # Seven joint positions + gripper opening width (sum of absolute finger positions).
     time_embedding: "learned"  # "learned" (one row per timestep) or "sinusoidal" (DiT: sin/cos + MLP).
+    action_chunk: 8  # WAM: future actions predicted per step (train_wam.py).
   train:
     output_dir: "runs/wm"  # Other training/diffusion settings inherit from dit.
     latent_source: "sample"  # Encode frames as posterior "sample" or deterministic "mean".
@@ -69,3 +70,8 @@ wam:
     preview_every: 1  # Epochs between sampled next-frame previews in TensorBoard.
     preview_samples: 4  # Fixed windows per split shown in each preview.
     sample_steps: 50  # DDIM steps used for previews.
+    action_loss_weight: 1.0  # WAM: weight of the action v-prediction loss.
+    proprio_loss_weight: 1.0  # WAM: weight of the next-state v-prediction loss.
+    p_world_mode: 0.25  # WAM: share of samples with clean actions (world-model mode).
+    p_policy_mode: 0.25  # WAM: share of samples with fully noised observations (policy mode).
+    metric_windows: 64  # WAM: val windows sampled for per-mode metrics.

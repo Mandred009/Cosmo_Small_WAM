@@ -20,7 +20,8 @@ from vae_model import build_vae
 from wm_model import LatentDiT
 
 # Reference categorical slots 1-4 (validated default palette), plus chart ink tokens.
-COLORS = {'real': '#2a78d6', 'frozen': '#eb6834', 'copy_last': '#1baf7a', 'vae_floor': '#eda100'}
+COLORS = {'real': '#2a78d6', 'frozen': '#eb6834', 'copy_last': '#1baf7a', 'vae_floor': '#eda100',
+          'wam': '#2a78d6', 'keep_state': '#1baf7a'}
 INK, INK_MUTED, GRID, SURFACE = '#0b0b0b', '#52514e', '#e4e3df', '#fcfcfb'
 
 
@@ -37,7 +38,7 @@ def load(run_dir, device):
 
 @torch.no_grad()
 def rollout(model, data, starts, horizon, history_len, alpha_bars, steps, label_id, proprio_mode, seed,
-            history_noise=0.0, clip_x0=None):
+            history_noise=0.0, clip_x0=None, prediction_type='epsilon'):
     """Return predicted latents [N, horizon, C, H, W] for (episode, start) pairs."""
     device = alpha_bars.device
     episodes = [data.episodes[e] for e, _ in starts]
@@ -57,19 +58,21 @@ def rollout(model, data, starts, horizon, history_len, alpha_bars, steps, label_
         level = torch.full((len(starts),), history_noise, device=device)
         history_in = noise_history(history, level, generator) if history_noise > 0 else history
         z = ddim_sample(model, history.shape[:1] + history.shape[2:], alpha_bars, steps, generator,
-                        clip_x0=clip_x0, l=labels, h=history_in, a=actions, o=proprio, hn=level)
+                        clip_x0=clip_x0, prediction_type=prediction_type, l=labels, h=history_in, a=actions, o=proprio, hn=level)
         predictions.append(z)
         history = torch.cat([history[:, 1:], z[:, None]], dim=1)
     return torch.stack(predictions, dim=1)
 
 
-def plot(curves, horizon, path, title):
+def plot(curves, horizon, path, title, ylabel='Pixel MSE vs real frame'):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
     labels = {'real': 'World model (true robot state)', 'frozen': 'World model (state frozen)',
-              'copy_last': 'Copy last real frame', 'vae_floor': 'VAE reconstruction (floor)'}
-    dashes = {'real': (None, None), 'frozen': (6, 2), 'copy_last': (2, 2), 'vae_floor': (1, 3)}
+              'copy_last': 'Copy last real frame', 'vae_floor': 'VAE reconstruction (floor)',
+              'wam': 'WAM (predicted state fed back)', 'keep_state': 'Keep initial state'}
+    dashes = {'real': (None, None), 'frozen': (6, 2), 'copy_last': (2, 2), 'vae_floor': (1, 3),
+              'wam': (None, None), 'keep_state': (2, 2)}
     steps = np.arange(1, horizon + 1)
     fig, ax = plt.subplots(figsize=(8, 4.5), dpi=150)
     fig.patch.set_facecolor(SURFACE); ax.set_facecolor(SURFACE)
@@ -80,7 +83,7 @@ def plot(curves, horizon, path, title):
         ax.annotate(labels[key], (steps[-1], values[-1]), xytext=(6, 0), textcoords='offset points',
                     va='center', fontsize=8, color=INK_MUTED)
     ax.set_xlabel('Rollout step (frames predicted from own outputs)', color=INK_MUTED)
-    ax.set_ylabel('Pixel MSE vs real frame', color=INK_MUTED)
+    ax.set_ylabel(ylabel, color=INK_MUTED)
     ax.set_title(title, color=INK, loc='left', fontsize=11)
     ax.grid(axis='y', color=GRID, linewidth=0.8); ax.set_axisbelow(True)
     for side in ('top', 'right'):
@@ -157,7 +160,8 @@ def main():
                 totals['vae_floor'][k] += ((decode(z_true) - targets[:, k]) ** 2).mean(dim=(1, 2, 3)).sum().cpu()
             for mode in modes:
                 latents = rollout(model, data, batch, args.horizon, K, alpha_bars, settings['sample_steps'],
-                                  settings['label_id'], mode, args.seed, history_noise, clip_x0)
+                                  settings['label_id'], mode, args.seed, history_noise, clip_x0,
+                                  config['diffusion']['prediction_type'])
                 for k in range(args.horizon):
                     decoded = decode(latents[:, k])
                     totals[mode][k] += ((decoded - targets[:, k]) ** 2).mean(dim=(1, 2, 3)).sum().cpu()

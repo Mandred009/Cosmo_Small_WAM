@@ -48,6 +48,8 @@ No policy server or downloaded demonstrations are needed to collect random play.
 | `convert_libero.py` | Convert LIBERO demos to episode files |
 | `diffusion.py` | DDIM sampling used for world-model previews |
 | `eval_rollout.py` | Closed-loop (autoregressive) rollout evaluation of a trained world model |
+| `wam.py`, `train_wam.py` | World-action model: joint diffusion of next frame, next state and an action chunk |
+| `eval_wam.py` | WAM evaluation: closed-loop rollout with predicted state, and policy action error |
 | `experiment.md`, `experiments/` | Experiment guideline, per-experiment configs and notes |
 | `load_data.py` | Load episode images as tensors for VAE training |
 | `vae_model.py`, `train_vae.py` | Spatial VAE and reconstruction/KL training |
