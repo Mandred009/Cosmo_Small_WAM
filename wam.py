@@ -90,7 +90,7 @@ class WAMDiT(nn.Module):
     """
     def __init__(self, d_model:int, heads:int, seq_len:int, dropout:float, no_dit_blocks:int, in_channels_z:int,
                  patch_size:int, num_timesteps:int, num_labels:int, no_actions:int, obs_len:int, history_len:int,
-                 time_embedding:str='sinusoidal', history_noise:bool=False, action_chunk:int=8):
+                 time_embedding:str='sinusoidal', history_noise:bool=False, action_chunk:int=8, text_dim:int=0):
         super().__init__()
         self.pe = PositionEncoding(d_model, seq_len)
         if time_embedding == 'learned':
@@ -101,7 +101,12 @@ class WAMDiT(nn.Module):
             self.action_time_embedding = SinusoidalTimeEmbedding(d_model)
         else:
             raise ValueError(f'Unknown time_embedding: {time_embedding}')
-        self.label_embedding = nn.Embedding(num_labels, d_model)
+        # Task conditioning: an ID lookup, or (text_dim > 0) a projection of a frozen
+        # language-model embedding of the instruction, so unseen tasks can be described.
+        if text_dim > 0:
+            self.text_projection = nn.Sequential(nn.Linear(text_dim, d_model), nn.SiLU(), nn.Linear(d_model, d_model))
+        else:
+            self.label_embedding = nn.Embedding(num_labels, d_model)
         self.patch_embedding = PatchEmbedding(2*in_channels_z,d_model,patch_size)
 
         # Noisy action chunk and noisy next state enter as extra tokens.
@@ -141,7 +146,8 @@ class WAMDiT(nn.Module):
         self.history_noise_embedding = SinusoidalTimeEmbedding(d_model) if history_noise else None
 
     def forward(self, z, a, o_next, t_obs, t_act, l, h, a_past, o, hn=None):
-        """z: noisy next frame [B,C,H,W]; a: noisy action chunk [B,chunk,A]; o_next: noisy
+        """l: task IDs [B], or instruction embeddings [B,text_dim] when text_dim > 0.
+        z: noisy next frame [B,C,H,W]; a: noisy action chunk [B,chunk,A]; o_next: noisy
         next state [B,obs]; h: history latents [B,K,C,H,W]; a_past: [B,K-1,A]; o: current state.
         Returns predictions for (frame, actions, next state) in the same shapes."""
         B, C, H, W = z.shape
@@ -154,7 +160,8 @@ class WAMDiT(nn.Module):
         n_frame = frame_tokens.shape[1]
         x = torch.cat([frame_tokens, action_tokens, proprio_tokens], dim=1)
 
-        cond = (self.time_embedding(t_obs) + self.action_time_embedding(t_act) + self.label_embedding(l)
+        task = self.text_projection(l) if hasattr(self, 'text_projection') else self.label_embedding(l)
+        cond = (self.time_embedding(t_obs) + self.action_time_embedding(t_act) + task
                 + self.past_action_encoder(a_past.flatten(1)) + self.proprio_encoder(o))
         if self.history_noise_embedding is not None:
             level = hn if hn is not None else torch.zeros(B, device=z.device)

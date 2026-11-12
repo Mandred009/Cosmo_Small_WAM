@@ -75,3 +75,6 @@ wam:
     p_world_mode: 0.25  # WAM: share of samples with clean actions (world-model mode).
     p_policy_mode: 0.25  # WAM: share of samples with fully noised observations (policy mode).
     metric_windows: 64  # WAM: val windows sampled for per-mode metrics.
+    max_hours: null  # WAM: stop training after the epoch that crosses this many hours.
+    instruction_embeddings: null  # WAM: instruction embedding table (embed_instructions.py); null = task IDs.
+    test_tasks: []  # WAM: task folders held out entirely (generalization test).

@@ -37,6 +37,13 @@ python -m pip install -e /path/to/LIBERO
 ```
 
 Use `--libero-root /path/to/LIBERO` with `play_libero.py` for a custom checkout.
+`eval_sim.py` imports LIBERO directly. LIBERO's top-level `libero/` folder has no
+`__init__.py`, so an editable install is not importable; put the checkout on the venv's
+path instead:
+
+```bash
+echo /path/to/LIBERO > .venv/lib/python3.11/site-packages/libero_checkout.pth
+```
 No policy server or downloaded demonstrations are needed to collect random play.
 
 ## Project files
@@ -50,6 +57,7 @@ No policy server or downloaded demonstrations are needed to collect random play.
 | `eval_rollout.py` | Closed-loop (autoregressive) rollout evaluation of a trained world model |
 | `wam.py`, `train_wam.py` | World-action model: joint diffusion of next frame, next state and an action chunk |
 | `eval_wam.py` | WAM evaluation: closed-loop rollout with predicted state, and policy action error |
+| `eval_sim.py` | Closed-loop WAM policy evaluation in the LIBERO simulator (success rate) |
 | `experiment.md`, `experiments/` | Experiment guideline, per-experiment configs and notes |
 | `load_data.py` | Load episode images as tensors for VAE training |
 | `vae_model.py`, `train_vae.py` | Spatial VAE and reconstruction/KL training |

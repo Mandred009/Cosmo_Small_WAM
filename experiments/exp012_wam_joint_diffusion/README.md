@@ -1,6 +1,6 @@
 # exp012: world-action model (joint frame + state + action diffusion)
 
-**Status:** done (WAM works in all modes; frames slightly worse than exp011)
+**Status:** done (94-98% success in the LIBERO simulator)
 **Date:** 2026-11-12
 **Builds on:** exp011 (reuses exp008's VAE)
 
@@ -113,6 +113,28 @@ frames and state MSE (raw units) vs real states:
   since demo actions change slowly. An open-loop comparison to the demo is not success
   rate; that needs closed-loop runs in the LIBERO simulator.
 
+## Simulator evaluation (closed loop, LIBERO)
+
+```bash
+.venv/bin/python eval_sim.py runs/exp012_wam_joint_diffusion --checkpoint last.pt --mode policy
+.venv/bin/python eval_sim.py runs/exp012_wam_joint_diffusion --checkpoint last.pt --mode joint
+```
+
+Task 10 is LIBERO `libero_goal` task 8. Protocol, following openpi's LIBERO evaluation: the
+task's 50 fixed initial states, 10 settle steps with the gripper open, at most 300
+steps, success = the environment's done flag. Every 4 steps the WAM samples an 8-action
+chunk from the last 4 camera frames (VAE-encoded), the last 3 executed actions and the
+current state; the first 4 actions are executed. The simulator's frame and state match
+the training format (checked against a converted demo). Single seed (0).
+
+| Mode | Success | Mean steps when successful |
+| --- | ---: | ---: |
+| policy (observations noised away) | **47/50 = 94%** | 75 |
+| joint (frame + state + actions generated together) | **49/50 = 98%** | 76 |
+
+Successful episodes take ~75 steps, shorter than the demos (78-125). Videos of the first
+4 episodes are in `wam/sim_last_policy_replan4/` and `wam/sim_last_joint_replan4/`.
+
 ## Conclusion and next steps
 
 The WAM works in all three modes: the world model with predicted state feedback, the
@@ -126,6 +148,6 @@ Next candidates:
   total val loss; the action loss overfits while samples still improve.
 - Action-loss overfitting: 40 demos are little for a policy; add tasks (task labels,
   `num_labels`) or regularize.
-- Closed-loop policy evaluation in the LIBERO simulator (success rate), using
-  `play_libero.py`'s environment setup.
+- Harder evaluation: more seeds, other tasks (needs multi-task training), checkpoint
+  comparison (best.pt vs last.pt) and replanning interval.
 - Ablations: frame quality vs `p_policy_mode`, loss weights.
