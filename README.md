@@ -58,6 +58,7 @@ No policy server or downloaded demonstrations are needed to collect random play.
 | `wam.py`, `train_wam.py` | World-action model: joint diffusion of next frame, next state and an action chunk |
 | `eval_wam.py` | WAM evaluation: closed-loop rollout with predicted state, and policy action error |
 | `eval_sim.py` | Closed-loop WAM policy evaluation in the LIBERO simulator (success rate) |
+| `eval_dream.py` | Synthetic-data quality: WAM dreams whole episodes, replayed in the simulator for fidelity and validity |
 | `benchmark_sim.py` | Full LIBERO benchmark over a run's tasks, one process per suite, per-suite summary |
 | `embed_instructions.py` | Frozen language-model embeddings of task instructions (language conditioning) |
 | `experiment.md`, `experiments/` | Experiment guideline, per-experiment configs and notes |

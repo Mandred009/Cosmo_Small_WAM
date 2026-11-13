@@ -188,6 +188,44 @@ each (above).
   Our model is in the from-scratch range, but was trained on 80% of the demos with 4
   tasks removed, so this is not a like-for-like comparison.
 
+## Synthetic data quality: dream-and-replay (`eval_dream.py`)
+
+```bash
+.venv/bin/python eval_dream.py runs/exp013_wam_all_tasks_language --task <folder> --episodes 20
+```
+
+After 10 real settle steps, the WAM dreams a whole episode with no simulator: every 4
+steps it samples an action chunk (policy mode) from its *imagined* history, then generates
+each next frame and state (world-model mode) and feeds them back. The dreamed actions are
+then replayed open loop in the simulator from the same initial state (deterministic
+physics), and the dream is compared with what really happens. 20 dreams per task,
+`best.pt`, horizon = suite step limit.
+
+| Task (suite) | Closed-loop policy (benchmark) | **Dreamed plans that succeed when replayed** | Pixel MSE dream vs sim, step 10 / 30 / 50 | State MSE, step 30 |
+| --- | ---: | ---: | --- | ---: |
+| put the bowl on the plate (goal) | 98% | **65%** | 0.0016 / 0.0065 / 0.0070 | 0.0011 |
+| pick up the milk … basket (object) | 86% | **75%** | 0.0014 / 0.0029 / 0.0044 | 0.0008 |
+| pick up the black bowl from table center … plate (spatial) | 86% | **65%** | 0.0014 / 0.0050 / 0.0056 | 0.0005 |
+| put the black bowl in the bottom drawer and close it (libero_10) | 74% | **10%** | 0.0087 / 0.0138 / 0.0234 | 0.0013 |
+
+Replays stop at success, so late-step errors are averaged over failing episodes only.
+VAE reconstruction error is ~0.0005 (0.0010 for the libero_10 kitchen scene).
+
+- **Dreamed actions are often physically valid.** 65-75% of fully imagined plans complete
+  short tasks blind, with no feedback; only 10% on the long drawer task.
+- **Dreamed frames are not.** The predicted robot state stays close to reality (state MSE
+  ~0.001 at step 30), but the images drift: by ~step 40 the arm fades or blurs, and objects
+  in the dream do not move even when the replayed actions grasp and place them (videos:
+  `wam/dream_best/<task>/dream_vs_replay_*.mp4`, dream left, simulator right). The policy
+  still acts well on these degraded frames, probably because it leans on the imagined
+  state and past actions.
+- The libero_10 kitchen scene is off from step 1 (0.0071 vs ~0.0004 elsewhere, VAE 0.0010); not explained yet.
+- **Implication for augmentation:** long dreamed episodes pair good action/state labels
+  with frames that no longer show what those actions do, so they are poor training data
+  for a vision-based policy. Usable as-is: short dreams (≲20 steps, pixel MSE ≲0.004)
+  branching from real frames; or, in simulation only, dreamed plans re-rendered by the
+  simulator (65-75% yield).
+
 ## Conclusion and next steps
 
 - **Multi-task training works for seen tasks:** one 49M model keeps single-task
