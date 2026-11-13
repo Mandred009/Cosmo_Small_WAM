@@ -1,6 +1,6 @@
 # exp013: WAM on all LIBERO tasks with language conditioning and held-out tasks
 
-**Status:** running
+**Status:** done (LIBERO 68.3% on 36 training tasks; 0% on held-out tasks)
 **Date:** 2026-11-12
 **Builds on:** exp012 (reuses exp008's VAE)
 
@@ -75,14 +75,138 @@ set -o pipefail
 
 | Model | Total | Trainable | Notes |
 | --- | ---: | ---: | --- |
-| WAM | see run_info.json | | exp012 + `text_projection` 721,920, minus the task-ID embedding |
+| WAM | 50,164,174 | 50,164,174 | exp012 + `text_projection` 721,920, minus the task-ID embedding |
 | VAE (frozen, from exp008) | 41,405,827 | 0 | |
 | Qwen2.5-0.5B-Instruct (offline, embeddings only) | ~494M | 0 | not part of the model at train/eval time |
 
 ## Results
 
-Pending.
+**Training.** Stopped by the 8 h budget after 91 epochs (~3,000 steps of 64 per epoch,
+~275k steps). `best.pt` = epoch 84 (val policy action MSE 0.0332). Epoch time ~5.3 min; data
+encoding ~15 min before training.
+
+Sampled policy action MSE (raw units, 256 windows per split) during training:
+
+| Epoch | val: unseen episodes of training tasks | test: unseen tasks |
+| ---: | ---: | ---: |
+| 10 | 0.0443 | **0.0472** (best) |
+| 30 | 0.0389 | 0.0569 |
+| 60 | 0.0354 | 0.0567 |
+| 84 (best.pt) | **0.0332** | ~0.057 |
+| repeat-last baseline | 0.0648 | 0.0526 |
+
+On unseen episodes of training tasks the policy keeps improving, ending 2× better than
+repeating the last action. On unseen tasks it peaks at epoch 10, then gets worse as it
+specializes to the training instructions, ending slightly behind repeat-last. Frame
+and next-state v-losses kept falling on val (frame 0.025, state 0.0032 at epoch 90).
+
+**Simulator** (`eval_sim.py --checkpoint best.pt --task <folder>`; openpi protocol: fixed
+initial states, 10 settle steps, per-suite step limit, replan every 4):
+
+| Task (suite) | Split | Policy mode | Joint mode |
+| --- | --- | ---: | ---: |
+| put the bowl on the plate (goal) | train | **48/50 = 96%** (exp012 single-task: 94%) | **48/50 = 96%** (exp012: 98%) |
+| pick up the milk and place it in the basket (object) | train | 18/20 = 90% | 19/20 = 95% |
+| turn on the stove and put the moka pot on it (libero_10) | train | 14/20 = 70% | 10/20 = 50% |
+| pick up the black bowl next to the ramekin … plate (spatial) | train | 8/20 = 40% | 11/20 = 55% |
+| put the wine bottle on top of the cabinet (goal) | **held out** | 0/20 | 0/20 |
+| pick up the ketchup and place it in the basket (object) | **held out** | 0/20 | 0/20 |
+| pick up the black bowl on the ramekin … plate (spatial) | **held out** | 0/20 | 0/20 |
+| put both moka pots on the stove (libero_10) | **held out** | 0/20 | 0/20 |
+
+How held-out episodes fail (videos in `wam/sim_best_*/<task>/`): the robot performs a
+related *training* task competently on the wrong object. On "ketchup", it picks up a
+different bottle and puts that in the basket. On "black bowl on the ramekin", it goes for
+a different black bowl. On "wine bottle on top of the cabinet", it puts the bowl on the stove.
+
+## Full LIBERO benchmark (36 training tasks × 50 episodes, policy mode, best.pt)
+
+```bash
+.venv/bin/python benchmark_sim.py runs/exp013_wam_all_tasks_language --checkpoint best.pt --mode policy
+```
+
+One process per suite runs in parallel. Two tasks (goal 0, spatial 0) crashed while
+creating environments, probably from EGL contention between the 4 processes; they were
+rerun on their own and the summary rebuilt with `--summary-only`. Held-out tasks: 0/20
+each (above).
+
+| Suite | Task | Split | Success |
+| --- | --- | --- | ---: |
+| libero_10 | 0: put both the alphabet soup and the tomato sauce in the basket | train | 18/50 = 36% |
+| libero_10 | 1: put both the cream cheese box and the butter in the basket | train | 36/50 = 72% |
+| libero_10 | 2: turn on the stove and put the moka pot on it | train | 30/50 = 60% |
+| libero_10 | 3: put the black bowl in the bottom drawer of the cabinet and close it | train | 37/50 = 74% |
+| libero_10 | 4: put the white mug on the left plate and put the yellow and white mug on the right plate | train | 14/50 = 28% |
+| libero_10 | 5: pick up the book and place it in the back compartment of the caddy | train | 33/50 = 66% |
+| libero_10 | 6: put the white mug on the plate and put the chocolate pudding to the right of the plate | train | 8/50 = 16% |
+| libero_10 | 7: put both the alphabet soup and the cream cheese box in the basket | train | 13/50 = 26% |
+| libero_10 | 9: put the yellow and white mug in the microwave and close it | train | 32/50 = 64% |
+| libero_goal | 0: open the middle drawer of the cabinet | train | 34/50 = 68% |
+| libero_goal | 1: put the bowl on the stove | train | 45/50 = 90% |
+| libero_goal | 3: open the top drawer and put the bowl inside | train | 28/50 = 56% |
+| libero_goal | 4: put the bowl on top of the cabinet | train | 43/50 = 86% |
+| libero_goal | 5: push the plate to the front of the stove | train | 44/50 = 88% |
+| libero_goal | 6: put the cream cheese in the bowl | train | 35/50 = 70% |
+| libero_goal | 7: turn on the stove | train | 47/50 = 94% |
+| libero_goal | 8: put the bowl on the plate | train | 49/50 = 98% |
+| libero_goal | 9: put the wine bottle on the rack | train | 0/50 = 0% |
+| libero_object | 0: pick up the alphabet soup and place it in the basket | train | 48/50 = 96% |
+| libero_object | 1: pick up the cream cheese and place it in the basket | train | 45/50 = 90% |
+| libero_object | 2: pick up the salad dressing and place it in the basket | train | 49/50 = 98% |
+| libero_object | 3: pick up the bbq sauce and place it in the basket | train | 47/50 = 94% |
+| libero_object | 5: pick up the tomato sauce and place it in the basket | train | 47/50 = 94% |
+| libero_object | 6: pick up the butter and place it in the basket | train | 46/50 = 92% |
+| libero_object | 7: pick up the milk and place it in the basket | train | 43/50 = 86% |
+| libero_object | 8: pick up the chocolate pudding and place it in the basket | train | 49/50 = 98% |
+| libero_object | 9: pick up the orange juice and place it in the basket | train | 49/50 = 98% |
+| libero_spatial | 0: pick up the black bowl between the plate and the ramekin and place it on the plate | train | 29/50 = 58% |
+| libero_spatial | 1: pick up the black bowl next to the ramekin and place it on the plate | train | 16/50 = 32% |
+| libero_spatial | 2: pick up the black bowl from table center and place it on the plate | train | 43/50 = 86% |
+| libero_spatial | 3: pick up the black bowl on the cookie box and place it on the plate | train | 27/50 = 54% |
+| libero_spatial | 4: pick up the black bowl in the top drawer of the wooden cabinet and place it on the plate | train | 31/50 = 62% |
+| libero_spatial | 6: pick up the black bowl next to the cookie box and place it on the plate | train | 35/50 = 70% |
+| libero_spatial | 7: pick up the black bowl on the stove and place it on the plate | train | 21/50 = 42% |
+| libero_spatial | 8: pick up the black bowl next to the plate and place it on the plate | train | 31/50 = 62% |
+| libero_spatial | 9: pick up the black bowl on the wooden cabinet and place it on the plate | train | 27/50 = 54% |
+
+| Suite | Training tasks | Success (training tasks) |
+| --- | ---: | ---: |
+| libero_10 | 9 | 49.1% |
+| libero_goal | 9 | 72.2% |
+| libero_object | 9 | 94.0% |
+| libero_spatial | 9 | 57.8% |
+| **all** | 36 | **68.3%** |
+
+- **68.3% on the 36 training tasks.** object 94%, goal 72%, spatial 58%, long-horizon (libero_10) 49%.
+- Weak spots: "put the wine bottle on the rack" is 0/50 although it is a training task
+  (its sibling "wine bottle on top of the cabinet" is held out; not investigated yet).
+  Two-object libero_10 tasks are 16-36%. Spatial tasks share one scene, so only the
+  instruction picks the bowl (32-86%).
+- For rough context only (approximate figures recalled from published LIBERO tables,
+  different protocols): from-scratch Diffusion Policy is reported around spatial ~78 /
+  object ~93 / goal ~68 / long ~50; large pretrained VLAs reach the mid-70s to 90s.
+  Our model is in the from-scratch range, but was trained on 80% of the demos with 4
+  tasks removed, so this is not a like-for-like comparison.
 
 ## Conclusion and next steps
 
-Pending.
+- **Multi-task training works for seen tasks:** one 49M model keeps single-task
+  performance on task 10 (96%) and reaches 50-95% on other training tasks. Spatial tasks
+  are the weakest (40-55%): every spatial task shares one scene, and only the
+  instruction says which bowl to move.
+- **No zero-shot task generalization:** 0% on all four held-out tasks. The motor skills
+  transfer, but the instruction does not. With 36 training instructions and a frozen,
+  mean-pooled LM embedding, an unseen instruction maps to the behavior of a similar
+  training instruction. This matches LIBERO results for much larger policies:
+  composing new instructions needs far more language diversity than 36 tasks.
+- The unseen-task action error was best at epoch 10. Longer training trades
+  generalization for specialization; early checkpoints might behave differently on
+  held-out tasks (not tested; only best.pt and last.pt are saved).
+
+Next candidates:
+
+- Report the full LIBERO benchmark on the 36 training tasks (success per suite).
+- Language grounding: token-level instruction features (cross-attention instead of one
+  pooled vector), and/or train on all 40 tasks with paraphrased instructions.
+- Save periodic checkpoints to study the generalization/specialization trade-off.
+- Retrain the VAE without the held-out tasks, for a fully clean held-out test.

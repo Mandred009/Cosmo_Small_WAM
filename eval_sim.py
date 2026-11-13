@@ -70,6 +70,7 @@ def main():
     parser.add_argument('run_dir', type=Path, help='experiment run folder containing wam/<checkpoint>')
     parser.add_argument('--checkpoint', default='last.pt')
     parser.add_argument('--mode', choices=['policy', 'joint'], default='policy')
+    parser.add_argument('--task', help='task folder name or instruction (default: the training task of a single-task run)')
     parser.add_argument('--episodes', type=int, default=50, help='initial states to evaluate (task has 50)')
     parser.add_argument('--replan', type=int, default=4, help='actions executed per sampled chunk')
     parser.add_argument('--parallel', type=int, default=10, help='environments run in lockstep')
@@ -94,7 +95,19 @@ def main():
     a_mean, a_std = to_device(stats['action_mean']), to_device(stats['action_std'])
     o_mean, o_std = to_device(stats['proprio_mean']), to_device(stats['proprio_std'])
     alpha_bars = torch.cumprod(1 - checkpoint['betas'].to(device), dim=0)
-    prompt = str(np.load(checkpoint['train_files'][0])['prompt'])
+    if args.task:
+        task_dir = Path(settings['data_dir']) / args.task
+        prompt = str(np.load(next(task_dir.glob('episode_*.npz')))['prompt']) if task_dir.is_dir() else args.task
+    else:
+        prompt = str(np.load(checkpoint['train_files'][0])['prompt'])
+    trained_prompts = {str(np.load(f)['prompt']) for f in {Path(f).parent / 'episode_00000.npz' for f in checkpoint['train_files']}}
+    if config['model'].get('text_dim'):
+        # Language-conditioned model: the instruction's normalized embedding is the task input.
+        if prompt not in stats['instructions']:
+            parser.error(f'No embedding for "{prompt}"; add it with embed_instructions.py')
+        task_vector = ((stats['instructions'][prompt] - stats['text_mean']) / stats['text_scale']).to(device)
+    elif prompt not in trained_prompts:
+        parser.error('This model is conditioned on a task ID and only knows its training task')
     suite_name, suite, task_index = find_task(prompt)
     task = suite.get_task(task_index)
     # LIBERO's own loader uses torch.load's old default; these files ship with the LIBERO checkout.
@@ -102,10 +115,12 @@ def main():
                              weights_only=False)
     max_steps = args.max_steps or MAX_STEPS[suite_name]
     episodes = min(args.episodes, len(init_states))
-    out_dir = args.run_dir / 'wam' / f'sim_{Path(args.checkpoint).stem}_{args.mode}_replan{args.replan}'
+    out_dir = (args.run_dir / 'wam' / f'sim_{Path(args.checkpoint).stem}_{args.mode}_replan{args.replan}'
+               / (args.task or task.name))
     out_dir.mkdir(parents=True, exist_ok=True)
     print(f'{suite_name} task {task_index}: "{prompt}" | {episodes} episodes, max {max_steps} steps, '
-          f'{args.mode} mode, replan every {args.replan}', flush=True)
+          f'{args.mode} mode, replan every {args.replan} | '
+          f'{"training task" if prompt in trained_prompts else "HELD-OUT task (never trained on)"}', flush=True)
 
     def encode(frames):
         images = torch.from_numpy(np.stack(frames)).permute(0, 3, 1, 2).float().to(device) / 255
@@ -139,7 +154,8 @@ def main():
             past = torch.from_numpy(np.stack([np.stack(actions[i][-(K - 1):]) for i in active])).to(device)
             state = torch.from_numpy(np.stack([states[i] for i in active])).to(device)
             n = len(active)
-            labels = torch.full((n,), settings['label_id'], dtype=torch.long, device=device)
+            labels = (task_vector.expand(n, -1) if config['model'].get('text_dim')
+                      else torch.full((n,), settings['label_id'], dtype=torch.long, device=device))
             _, chunk_actions, _ = wam_sample(
                 model, (n,) + tuple(history.shape[2:]), (n, chunk, len(a_mean)), len(o_mean), alpha_bars,
                 settings['sample_steps'], args.mode, labels, history, (past - a_mean) / a_std,
@@ -174,6 +190,7 @@ def main():
     report = {'run_dir': str(args.run_dir), 'checkpoint': args.checkpoint, 'checkpoint_epoch': checkpoint['epoch'],
               'suite': suite_name, 'task_index': task_index, 'prompt': prompt, 'mode': args.mode,
               'replan': args.replan, 'max_steps': max_steps, 'episodes': len(results),
+              'held_out_task': prompt not in trained_prompts,
               'success_rate': len(successes) / len(results),
               'mean_steps_successful': float(np.mean([r['steps'] for r in successes])) if successes else None,
               'per_episode': results}
