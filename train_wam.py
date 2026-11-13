@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
-from torch.utils.data import DataLoader
+from torch.utils.data import ConcatDataset, DataLoader
 from torch.utils.tensorboard import SummaryWriter
 from PIL import Image
 
@@ -26,9 +26,12 @@ class WAMDataset(WorldModelDataset):
     """World-model windows plus WAM targets. For history frames z[s:e] (e = s + K):
     target frame z[e], past actions a[s:e-1], current state o[e-1], next state o[e] and the
     action chunk a[e-1 : e-1+chunk], padded with the last action past the episode end."""
-    def __init__(self, *args, action_chunk=8, **kwargs):
+    def __init__(self, *args, action_chunk=8, play=False, **kwargs):
         super().__init__(*args, **kwargs)
         self.action_chunk = action_chunk
+        # Play data (random actions) trains only the world-model outputs: its actions are
+        # inputs (clean), its action loss is masked, and it gets the neutral instruction.
+        self.play = play
         # Each episode's instruction; text_table (prompt -> normalized embedding) is set
         # by the trainer when the model is conditioned on language.
         for episode, path in zip(self.episodes, self.files):
@@ -50,7 +53,11 @@ class WAMDataset(WorldModelDataset):
                 'past_actions': actions[start:end - 1], 'proprio': episode['proprio'][end - 1],
                 'next_proprio': episode['proprio'][end], 'actions': chunk, 'action_mask': mask}
         if self.text_table is not None:
-            item['text'] = self.text_table[episode['prompt']]
+            text = self.text_table[episode['prompt']]
+            item['text'] = torch.zeros_like(text) if self.play else text  # 0 = mean instruction
+        if self.play:
+            item['action_mask'] = torch.zeros_like(mask)
+        item['play'] = torch.tensor(float(self.play))
         return item
 
 
@@ -61,13 +68,16 @@ def task_condition(batch, settings, device):
     return torch.full((len(batch['z']),), settings['label_id'], dtype=torch.long, device=device)
 
 
-def sample_timesteps(batch, num_timesteps, settings, device, generator=None):
+def sample_timesteps(batch, num_timesteps, settings, device, generator=None, play=None):
     """Independent observation/action timesteps, with forced world-model and policy cases."""
     t_obs = torch.randint(num_timesteps, (batch,), device=device, generator=generator)
     t_act = torch.randint(num_timesteps, (batch,), device=device, generator=generator)
     u = torch.rand(batch, device=device, generator=generator)
     world = u < settings['p_world_mode']  # actions clean: forward dynamics
     policy = (u >= settings['p_world_mode']) & (u < settings['p_world_mode'] + settings['p_policy_mode'])
+    if play is not None:
+        world = world | (play > 0)  # play windows: always clean actions (world-model mode)
+        policy = policy & (play == 0)
     t_act = torch.where(world, torch.zeros_like(t_act), t_act)
     t_obs = torch.where(policy, torch.full_like(t_obs, num_timesteps - 1), t_obs)
     return t_obs, t_act
@@ -83,7 +93,7 @@ def run_epoch(model, loader, alpha_bars, device, settings, seed, optimizer=None,
         for batch in loader:
             batch = {key: value.to(device) for key, value in batch.items()}
             B = len(batch['z'])
-            t_obs, t_act = sample_timesteps(B, len(alpha_bars), settings, device, generator)
+            t_obs, t_act = sample_timesteps(B, len(alpha_bars), settings, device, generator, batch.get('play'))
             noisy, targets = {}, {}
             for key, t in (('z', t_obs), ('next_proprio', t_obs), ('actions', t_act)):
                 x0 = batch[key]
@@ -99,7 +109,7 @@ def run_epoch(model, loader, alpha_bars, device, settings, seed, optimizer=None,
                                   labels, history, batch['past_actions'], batch['proprio'], level)
             frame_loss = F.mse_loss(v_z, targets['z'])
             mask = batch['action_mask'][..., None]
-            action_loss = ((v_a - targets['actions']) ** 2 * mask).sum() / (mask.sum() * v_a.shape[-1])
+            action_loss = ((v_a - targets['actions']) ** 2 * mask).sum() / (mask.sum().clamp_min(1) * v_a.shape[-1])
             proprio_loss = F.mse_loss(v_o, targets['next_proprio'])
             loss = (frame_loss + settings['action_loss_weight'] * action_loss
                     + settings['proprio_loss_weight'] * proprio_loss)
@@ -239,7 +249,10 @@ def main():
     val_data = WAMDataset(vae, val_files, settings, K, device, max_windows, action_chunk=chunk)
     test_data = (WAMDataset(vae, test_files, settings, K, device, max_windows, action_chunk=chunk)
                  if test_files else None)
-    datasets = [data for data in (train_data, val_data, test_data) if data is not None]
+    play_files = sorted(Path(settings['play_data_dir']).rglob('episode_*.npz')) if settings.get('play_data_dir') else []
+    play_data = (WAMDataset(vae, play_files, settings, K, device, max_windows, action_chunk=chunk, play=True)
+                 if play_files else None)
+    datasets = [data for data in (train_data, val_data, test_data, play_data) if data is not None]
 
     # Normalize latents (one global mean/std) and actions/states (per dimension) with
     # training statistics only; the checkpoint keeps them for sampling and evaluation.
@@ -273,12 +286,16 @@ def main():
     p = model_config['patch_size']
     if channels != model_config['in_channels_z'] or (height // p) * (width // p) != model_config['seq_len']:
         parser.error('VAE latent grid does not match the DiT settings')
-    train_loader = DataLoader(train_data, batch_size=settings['batch_size'], shuffle=True)
+    # Statistics above come from demonstrations only; play windows are mixed into training.
+    train_source = ConcatDataset([train_data, play_data]) if play_data is not None else train_data
+    train_loader = DataLoader(train_source, batch_size=settings['batch_size'], shuffle=True)
     val_loader = DataLoader(val_data, batch_size=settings['batch_size'])
     test_loader = DataLoader(test_data, batch_size=settings['batch_size']) if test_data is not None else None
     print(f'Episodes: train={len(train_data.files)}, val={len(val_data.files)}, '
-          f'test={len(test_data.files) if test_data else 0} ({len(test_tasks)} held-out tasks)', flush=True)
-    print(f'Windows: train={len(train_data)}, val={len(val_data)}, test={len(test_data) if test_data else 0}; '
+          f'test={len(test_data.files) if test_data else 0} ({len(test_tasks)} held-out tasks), '
+          f'play={len(play_data.files) if play_data else 0}', flush=True)
+    print(f'Windows: train={len(train_data)}, play={len(play_data) if play_data else 0}, val={len(val_data)}, '
+          f'test={len(test_data) if test_data else 0}; '
           f'history={K}; action chunk={chunk}; task conditioning: '
           f'{"instruction embeddings" if instructions is not None else "task ID"}', flush=True)
 
@@ -330,7 +347,8 @@ def main():
                 'vae_checkpoint': str(vae_path.resolve()), 'vae_config': vae_config, 'stats': stats,
                 'latent_mean': stats['latent'][0], 'latent_std': stats['latent'][1], 'betas': betas.cpu(),
                 'train_files': train_data.files, 'val_files': val_data.files,
-                'test_files': test_data.files if test_data else [], 'test_tasks': sorted(test_tasks), 'params': params,
+                'test_files': test_data.files if test_data else [], 'test_tasks': sorted(test_tasks),
+                'play_files': play_data.files if play_data else [], 'params': params,
                 'window_alignment': ('history=z[s:e], target=z[e], past_actions=a[s:e-1], proprio=o[e-1], '
                                      'next_proprio=o[e], actions=a[e-1:e-1+chunk] (e=s+K)'),
                 'max_batches': args.max_batches,
