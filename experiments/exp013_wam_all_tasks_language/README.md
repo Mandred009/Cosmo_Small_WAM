@@ -226,6 +226,42 @@ VAE reconstruction error is ~0.0005 (0.0010 for the libero_10 kitchen scene).
   branching from real frames; or, in simulation only, dreamed plans re-rendered by the
   simulator (65-75% yield).
 
+## Diagnostic: re-anchoring the dream (`eval_dream.py --anchor-every N`)
+
+Is dream drift compounding error, or a limit on single-step quality? The simulator steps
+the dreamed actions in lockstep (equal to replay; step 1 matches the pure dream exactly),
+and every N steps the imagined history frames and state are replaced with the real ones.
+`best.pt`, 10 dreams per task, 150 steps.
+
+| Re-anchor every | put the bowl on the plate: mean pixel MSE (steps 1-100) | success | pick up the milk: mean pixel MSE | success |
+| ---: | ---: | ---: | ---: | ---: |
+| never (pure dream) | 0.0072 | 40% | 0.0035 | 70% |
+| 20 steps | 0.0031 | 90% | 0.0019 | 90% |
+| 10 steps | 0.0019 | 90% | 0.0012 | 100% |
+| 5 steps | 0.0012 | 100% | 0.0009 | 80% |
+| 1 step | 0.0007 | 100% | 0.0006 | 90% |
+
+Pixel MSE by steps since the last anchor (anchor every 20):
+
+| Steps since anchor | 1 | 2 | 5 | 10 | 20 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| put the bowl on the plate | 0.0007 | 0.0009 | 0.0019 | 0.0035 | 0.0055 |
+| pick up the milk | 0.0006 | 0.0008 | 0.0013 | 0.0020 | 0.0032 |
+
+(VAE reconstruction floor ~0.0005. Success uses 10 episodes: about ±15 points.)
+
+- **The drift is compounding error, not a single-step limit.** Right after a real frame,
+  error is back at ~0.0006-0.0007, just above the VAE floor. It then regrows at a similar
+  rate in every window, and mean error falls steadily as anchors get more frequent.
+- Within-window growth is faster than at the start of a pure dream (step 10: 0.0035 vs
+  0.0016 for the bowl task): later windows contain the arm moving and manipulating, which
+  drifts faster than the near-static start.
+- Dreamed actions become reliable with occasional correction: 90-100% success when
+  re-anchored every 5-20 steps vs 40-70% for pure dreams.
+- Implications: (1) self-forcing / training on own rollouts targets exactly this failure;
+  (2) for synthetic data, clips of ≲10 steps branching from real frames keep error near
+  ~0.002-0.0035, which is usable today.
+
 ## Conclusion and next steps
 
 - **Multi-task training works for seen tasks:** one 49M model keeps single-task

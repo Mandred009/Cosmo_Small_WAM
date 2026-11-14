@@ -40,6 +40,8 @@ def main():
     parser.add_argument('--parallel', type=int, default=10)
     parser.add_argument('--videos', type=int, default=3)
     parser.add_argument('--seed', type=int, default=0)
+    parser.add_argument('--anchor-every', type=int, default=0,
+                        help='replace the imagined history/state with real ones every N steps (0: pure dream)')
     parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     args = parser.parse_args()
     setup_libero()
@@ -71,7 +73,8 @@ def main():
         condition = lambda n: task_vector.expand(n, -1)
     else:
         condition = lambda n: torch.full((n,), settings['label_id'], dtype=torch.long, device=device)
-    out_dir = args.run_dir / 'wam' / f'dream_{Path(args.checkpoint).stem}' / (args.task or task.name)
+    suffix = f'_anchor{args.anchor_every}' if args.anchor_every else ''
+    out_dir = args.run_dir / 'wam' / f'dream_{Path(args.checkpoint).stem}{suffix}' / (args.task or task.name)
     out_dir.mkdir(parents=True, exist_ok=True)
     print(f'{suite_name} task {task_index}: "{prompt}" | {episodes} dreams of {horizon} steps, replan {args.replan}',
           flush=True)
@@ -84,6 +87,7 @@ def main():
     pixel = torch.zeros(horizon)
     state_err = torch.zeros(horizon)
     counts = torch.zeros(horizon)
+    pixel_since, counts_since = torch.zeros(horizon), torch.zeros(horizon)  # by steps since last anchor
     results = []
     for group in range(0, episodes, args.parallel):
         ids = list(range(group, min(group + args.parallel, episodes)))
@@ -104,67 +108,83 @@ def main():
         envs = [OffScreenRenderEnv(bddl_file_name=suite.get_task_bddl_file_path(task_index),
                                    camera_heights=256, camera_widths=256) for _ in ids]
         starts = [start(env, i) for env, i in zip(envs, ids)]
-        # --- Dream: no simulator from here on. ---
+        # --- Dream, with the simulator stepping the same actions in lockstep. Physics is
+        # deterministic, so this equals replaying the dreamed actions afterwards; it also
+        # provides real frames for re-anchoring. ---
         history = torch.stack([encode(frames[-K:]) for frames, _, _ in starts])
         past = torch.from_numpy(np.stack([np.stack(acts[-(K - 1):]) for _, acts, _ in starts])).to(device)
         past = (past - a_mean) / a_std
         state = (torch.from_numpy(np.stack([s for _, _, s in starts])).to(device) - o_mean) / o_std
+        recent = [list(frames[-K:]) for frames, _, _ in starts]   # real frames, for re-anchoring
+        real_state = [s for _, _, s in starts]
         generator = torch.Generator(device=device).manual_seed(args.seed + group)
-        dream_frames, dream_states, dream_actions = [], [], []
         frame_shape = (n,) + tuple(history.shape[2:])
-        while len(dream_actions) < horizon:
+        done, ended, taken = [False] * n, [False] * n, [0] * n
+        videos = [[] for _ in ids]
+        t, since = 0, 0
+        while t < horizon and not all(ended):
             _, plan, _ = wam_sample(model, frame_shape, (n, chunk, len(a_mean)), len(o_mean), alpha_bars,
                                     settings['sample_steps'], 'policy', condition(n), history, past, state,
                                     generator=generator)
             plan = ((plan * a_std + a_mean).clamp(-1, 1) - a_mean) / a_std  # executable range, normalized
-            for k in range(min(args.replan, horizon - len(dream_actions))):
+            for k in range(min(args.replan, horizon - t)):
                 remaining = plan[:, k:]
                 actions = torch.cat([remaining, remaining[:, -1:].expand(-1, chunk - remaining.shape[1], -1)], dim=1)
                 z, _, next_state = wam_sample(model, frame_shape, actions.shape, len(o_mean), alpha_bars,
                                               settings['sample_steps'], 'world', condition(n), history, past, state,
                                               actions=actions, generator=generator)
-                dream_frames.append(decode(z).cpu())
-                dream_states.append((next_state * o_std + o_mean).cpu())
-                dream_actions.append((plan[:, k] * a_std + a_mean).cpu())
+                dream = decode(z).cpu()
+                dream_state = (next_state * o_std + o_mean).cpu()
+                executed = (plan[:, k] * a_std + a_mean).cpu().numpy()
+                since += 1
+                for row, env in enumerate(envs):
+                    if ended[row]:
+                        continue
+                    obs, _, env_done, _ = env.step(executed[row])
+                    frame, real_state[row] = observe(obs)
+                    recent[row] = (recent[row] + [frame])[-K:]
+                    real = torch.from_numpy(frame).permute(2, 0, 1).float()
+                    error = ((dream[row].float() - real) / 255).pow(2).mean()
+                    pixel[t] += error
+                    state_err[t] += (dream_state[row] - torch.from_numpy(real_state[row])).pow(2).mean()
+                    counts[t] += 1
+                    pixel_since[since - 1] += error
+                    counts_since[since - 1] += 1
+                    taken[row] += 1
+                    if ids[row] < args.videos:
+                        videos[row].append(np.concatenate([dream[row].permute(1, 2, 0).numpy(), frame], axis=1))
+                    if env_done:
+                        done[row] = ended[row] = True
                 history = torch.cat([history[:, 1:], z[:, None]], dim=1)
                 past = torch.cat([past[:, 1:], plan[:, k:k + 1]], dim=1)
                 state = next_state
-        dream_frames = torch.stack(dream_frames, 1)   # [n, T, 3, H, W] uint8
-        dream_states = torch.stack(dream_states, 1)   # [n, T, obs]
-        dream_actions = torch.stack(dream_actions, 1).numpy()
-        # --- Replay the dreamed actions open loop in the simulator. ---
+                t += 1
+                if args.anchor_every and since >= args.anchor_every:
+                    # Re-anchor: real frames and state replace the imagined ones.
+                    history = torch.stack([encode(frames) for frames in recent])
+                    state = (torch.from_numpy(np.stack(real_state)).to(device) - o_mean) / o_std
+                    since = 0
         for row, (env, i) in enumerate(zip(envs, ids)):
-            start(env, i)  # same seed, initial state and settle actions: deterministic
-            done, real_frames = False, []
-            for t in range(horizon):
-                obs, _, env_done, _ = env.step(dream_actions[row, t])
-                frame, real_state = observe(obs)
-                real_frames.append(frame)
-                real = torch.from_numpy(frame).permute(2, 0, 1).float()
-                pixel[t] += ((dream_frames[row, t].float() - real) / 255).pow(2).mean()
-                state_err[t] += (dream_states[row, t] - torch.from_numpy(real_state)).pow(2).mean()
-                counts[t] += 1
-                if env_done:
-                    done = True
-                    break
-            results.append({'episode': i, 'replay_success': done, 'steps': t + 1})
-            if i < args.videos:
-                dream = dream_frames[row, :len(real_frames)].permute(0, 2, 3, 1).numpy()
-                imageio.mimwrite(out_dir / f'dream_vs_replay_{i:02d}_{"success" if done else "fail"}.mp4',
-                                 [np.concatenate([d, r], axis=1) for d, r in zip(dream, real_frames)],
-                                 fps=20, macro_block_size=1)
+            results.append({'episode': i, 'success': done[row], 'steps': taken[row]})
+            if videos[row]:
+                imageio.mimwrite(out_dir / f'dream_vs_sim_{i:02d}_{"success" if done[row] else "fail"}.mp4',
+                                 videos[row], fps=20, macro_block_size=1)
             env.close()
-        print(f"  episodes {ids[0]}-{ids[-1]}: {sum(r['replay_success'] for r in results[-n:])}/{n} dreamed plans "
-              f"succeed when replayed", flush=True)
+        print(f"  episodes {ids[0]}-{ids[-1]}: {sum(r['success'] for r in results[-n:])}/{n} succeed", flush=True)
 
     valid = counts > 0
     pixel_curve = (pixel[valid] / counts[valid]).tolist()
     state_curve = (state_err[valid] / counts[valid]).tolist()
     marks = [k for k in (1, 5, 10, 20, 30, 50, 75, 100, 150, 200, 300) if k <= len(pixel_curve)]
-    success = sum(r['replay_success'] for r in results) / len(results)
+    success = sum(r['success'] for r in results) / len(results)
+    valid_since = counts_since > 0
+    since_curve = (pixel_since[valid_since] / counts_since[valid_since]).tolist()
+    mean_pixel_100 = float(pixel[:100].sum() / counts[:100].sum())
     report = {'run_dir': str(args.run_dir), 'checkpoint': args.checkpoint, 'checkpoint_epoch': checkpoint['epoch'],
               'suite': suite_name, 'task_index': task_index, 'prompt': prompt, 'horizon': horizon,
-              'replan': args.replan, 'episodes': len(results), 'replay_success_rate': success,
+              'replan': args.replan, 'anchor_every': args.anchor_every, 'episodes': len(results),
+              'success_rate': success, 'mean_pixel_mse_first_100_steps': mean_pixel_100,
+              'pixel_mse_by_steps_since_anchor': since_curve,
               'pixel_mse_per_step': pixel_curve, 'state_mse_per_step': state_curve,
               'summary': {k: {'pixel_mse': round(pixel_curve[k - 1], 6), 'state_mse': round(state_curve[k - 1], 6)}
                           for k in marks},
@@ -173,7 +193,13 @@ def main():
     print(f"{'step':>5} {'pixel MSE':>10} {'state MSE':>10}   (dream vs simulator under the same actions)")
     for k in marks:
         print(f'{k:>5} {pixel_curve[k - 1]:>10.5f} {state_curve[k - 1]:>10.6f}')
-    print(f'Dreamed plans that complete the task when replayed: {success:.1%} | saved to {out_dir.resolve()}')
+    if args.anchor_every:
+        print('pixel MSE by steps since the last anchor: '
+              + ' '.join(f'{k}:{since_curve[k - 1]:.5f}' for k in range(1, len(since_curve) + 1)
+                         if k in (1, 2, 5, 10, 20) or k == len(since_curve)))
+    print(f'Mean pixel MSE over steps 1-100: {mean_pixel_100:.5f}')
+    print(f'Success (dreamed actions executed{"" if not args.anchor_every else f", re-anchored every {args.anchor_every}"}): '
+          f'{success:.1%} | saved to {out_dir.resolve()}')
 
 
 if __name__ == '__main__':
