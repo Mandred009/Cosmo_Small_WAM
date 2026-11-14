@@ -98,7 +98,7 @@ def main():
             env.reset()
             env.set_init_state(init_states[i])
             frames, actions = [], []
-            for _ in range(10):
+            for _ in range(max(10, K)):  # settle; also fills a K-frame history
                 obs, _, _, _ = env.step(SETTLE_ACTION)
                 frame, state = observe(obs)
                 frames.append(frame)

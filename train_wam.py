@@ -354,6 +354,11 @@ def main():
                 'max_batches': args.max_batches,
             }
             torch.save(checkpoint, output_dir / 'last.pt')
+            if settings.get('save_every') and epoch % settings['save_every'] == 0:
+                # Small periodic snapshot: the sampling (EMA) weights and what evaluation needs.
+                snapshot = {key: value for key, value in checkpoint.items()
+                            if key not in ('optimizer_state_dict', 'raw_model_state_dict')}
+                torch.save(snapshot, output_dir / f'epoch_{epoch:03d}.pt')
             # Select on sampled policy error: in exp012 the action v-loss overfit while
             # sampled actions kept improving, so total val loss picked an early epoch.
             if results is not None and results['action_mse_raw/policy'] < best_metric:

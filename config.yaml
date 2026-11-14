@@ -79,3 +79,4 @@ wam:
     instruction_embeddings: null  # WAM: instruction embedding table (embed_instructions.py); null = task IDs.
     test_tasks: []  # WAM: task folders held out entirely (generalization test).
     play_data_dir: null  # WAM: play episodes (collect_play.py) mixed into training, world-model mode only.
+    save_every: null  # WAM: also save EMA-only checkpoints every N epochs (epoch_NNN.pt).

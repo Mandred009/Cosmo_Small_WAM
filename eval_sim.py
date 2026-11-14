@@ -137,7 +137,7 @@ def main():
             env.reset()
             obs = env.set_init_state(init_states[i])
             frames[i], actions[i], videos[i] = [], [], []
-            for _ in range(10):  # let objects settle; these steps fill the history
+            for _ in range(max(10, K)):  # let objects settle; these steps fill the history
                 obs, _, _, _ = env.step(SETTLE_ACTION)
                 frame, states[i] = observe(obs)
                 frames[i].append(frame)
