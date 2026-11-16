@@ -26,8 +26,16 @@ class WAMDataset(WorldModelDataset):
     """World-model windows plus WAM targets. For history frames z[s:e] (e = s + K):
     target frame z[e], past actions a[s:e-1], current state o[e-1], next state o[e] and the
     action chunk a[e-1 : e-1+chunk], padded with the last action past the episode end."""
-    def __init__(self, *args, action_chunk=8, play=False, **kwargs):
+    def __init__(self, *args, action_chunk=8, play=False, start_padding=False, **kwargs):
         super().__init__(*args, **kwargs)
+        # Start padding: K-1 extra windows per episode whose history begins before frame 0,
+        # filled with copies of the first frame and no-op past actions (pad_action). The
+        # demos have their no-op actions filtered out, so without this a stationary start,
+        # as every simulator evaluation has, is out of distribution.
+        if start_padding:
+            for episode_index in range(len(self.episodes)):
+                self.windows.extend((episode_index, s) for s in range(-(self.history_len - 1), 0))
+        self.pad_action = None  # normalized no-op action, set by the trainer
         self.action_chunk = action_chunk
         # Play data (random actions) trains only the world-model outputs: its actions are
         # inputs (clean), its action loss is masked, and it gets the neutral instruction.
@@ -49,8 +57,14 @@ class WAMDataset(WorldModelDataset):
         mask[:len(chunk)] = 1
         if len(chunk) < self.action_chunk:
             chunk = torch.cat([chunk, chunk[-1:].expand(self.action_chunk - len(chunk), -1)])
-        item = {'z': episode['z'][end], 'history': episode['z'][start:end],
-                'past_actions': actions[start:end - 1], 'proprio': episode['proprio'][end - 1],
+        if start >= 0:
+            history, past = episode['z'][start:end], actions[start:end - 1]
+        else:
+            history = episode['z'][torch.arange(start, end).clamp_min(0)]
+            past = actions[torch.arange(start, end - 1).clamp_min(0)].clone()
+            past[:-start] = self.pad_action  # the first -start past actions precede the episode
+        item = {'z': episode['z'][end], 'history': history,
+                'past_actions': past, 'proprio': episode['proprio'][end - 1],
                 'next_proprio': episode['proprio'][end], 'actions': chunk, 'action_mask': mask}
         if self.text_table is not None:
             text = self.text_table[episode['prompt']]
@@ -245,9 +259,10 @@ def main():
     max_windows = None if args.max_batches is None else args.max_batches * settings['batch_size']
     K, chunk = model_config['history_len'], model_config['action_chunk']
     print(f'Encoding episodes on {device} with frozen VAE...', flush=True)
-    train_data = WAMDataset(vae, train_files, settings, K, device, max_windows, action_chunk=chunk)
-    val_data = WAMDataset(vae, val_files, settings, K, device, max_windows, action_chunk=chunk)
-    test_data = (WAMDataset(vae, test_files, settings, K, device, max_windows, action_chunk=chunk)
+    padding = bool(settings.get('start_padding'))
+    train_data = WAMDataset(vae, train_files, settings, K, device, max_windows, action_chunk=chunk, start_padding=padding)
+    val_data = WAMDataset(vae, val_files, settings, K, device, max_windows, action_chunk=chunk, start_padding=padding)
+    test_data = (WAMDataset(vae, test_files, settings, K, device, max_windows, action_chunk=chunk, start_padding=padding)
                  if test_files else None)
     play_files = sorted(Path(settings['play_data_dir']).rglob('episode_*.npz')) if settings.get('play_data_dir') else []
     play_data = (WAMDataset(vae, play_files, settings, K, device, max_windows, action_chunk=chunk, play=True)
@@ -278,6 +293,10 @@ def main():
             if missing:
                 parser.error(f'No instruction embedding for: {sorted(missing)}')
             data.text_table = table
+    # The simulator evaluations' settle action (no motion, gripper open), normalized.
+    pad_action = (torch.tensor([0, 0, 0, 0, 0, 0, -1.0]) - stats['action_mean']) / stats['action_std']
+    for data in datasets:
+        data.pad_action = pad_action
     for episode in [episode for data in datasets for episode in data.episodes]:
         episode['z'].sub_(stats['latent'][0]).div_(stats['latent'][1])
         episode['actions'].sub_(stats['action_mean']).div_(stats['action_std'])
