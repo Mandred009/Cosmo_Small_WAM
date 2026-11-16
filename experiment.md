@@ -125,3 +125,4 @@ Final and best metrics, with the epoch. Note what the preview images show.
 | exp017 | [wam_pad_history4](experiments/exp017_wam_pad_history4/README.md) | done | Start-padded windows, history 4 | Control: closed loop 95%; dreams and drift as exp013 |
 | exp018 | [wam_pad_history8](experiments/exp018_wam_pad_history8/README.md) | done | Start-padded windows, history 8 | **Best: task 10 closed loop 100%; dream validity 100/75/85/5%**; frame drift unchanged |
 | exp019 | [wam_pad_history16](experiments/exp019_wam_pad_history16/README.md) | done | Start-padded windows, history 16 | Padding fixes closed loop (100%, was 15%); dreams worse than K=8 |
+| exp020 | [wam_stack_history8](experiments/exp020_wam_stack_history8/README.md) | done | exp018 with stacked history channels instead of the 1x1-conv encoder | No gain: closed loop 90%, dream validity 70/60/40/5%, drift slightly faster; the bottleneck was not the limit |

@@ -192,6 +192,7 @@ def build_config(full_config):
                   'no_actions': wm['model']['no_actions'], 'obs_len': wm['model']['proprio_obs_len'],
                   'time_embedding': wm['model'].get('time_embedding', 'sinusoidal'),
                   'history_noise': wm.get('train', {}).get('history_noise_max', 0) > 0,
+                  'history_encoder': wm['model'].get('history_encoder', 'conv'),
                   'action_chunk': wm['model'].get('action_chunk', 8)},
         'diffusion': {**base['diffusion'], **wm.get('diffusion', {})},
         'train': {**base['train'], 'output_dir': 'runs/wam', **wm.get('train', {}),

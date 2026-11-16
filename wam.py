@@ -90,7 +90,8 @@ class WAMDiT(nn.Module):
     """
     def __init__(self, d_model:int, heads:int, seq_len:int, dropout:float, no_dit_blocks:int, in_channels_z:int,
                  patch_size:int, num_timesteps:int, num_labels:int, no_actions:int, obs_len:int, history_len:int,
-                 time_embedding:str='sinusoidal', history_noise:bool=False, action_chunk:int=8, text_dim:int=0):
+                 time_embedding:str='sinusoidal', history_noise:bool=False, action_chunk:int=8, text_dim:int=0,
+                 history_encoder:str='conv'):
         super().__init__()
         self.pe = PositionEncoding(d_model, seq_len)
         if time_embedding == 'learned':
@@ -107,7 +108,11 @@ class WAMDiT(nn.Module):
             self.text_projection = nn.Sequential(nn.Linear(text_dim, d_model), nn.SiLU(), nn.Linear(d_model, d_model))
         else:
             self.label_embedding = nn.Embedding(num_labels, d_model)
-        self.patch_embedding = PatchEmbedding(2*in_channels_z,d_model,patch_size)
+        # History: 'conv' compresses all K frames to one C-channel map with 1x1 convs;
+        # 'stack' feeds all K frames' channels straight into the patch embedding.
+        self.stack_history = history_encoder == 'stack'
+        history_channels = history_len*in_channels_z if self.stack_history else in_channels_z
+        self.patch_embedding = PatchEmbedding(in_channels_z + history_channels, d_model, patch_size)
 
         # Noisy action chunk and noisy next state enter as extra tokens.
         self.action_chunk = action_chunk
@@ -141,7 +146,8 @@ class WAMDiT(nn.Module):
             nn.Linear(d_model,d_model)
         )
 
-        self.history_encoder = HistoryEncoder(history_len,in_channels_z)
+        if not self.stack_history:
+            self.history_encoder = HistoryEncoder(history_len,in_channels_z)
         # Noise level added to the history (noise augmentation), embedded like a timestep.
         self.history_noise_embedding = SinusoidalTimeEmbedding(d_model) if history_noise else None
 
@@ -153,7 +159,7 @@ class WAMDiT(nn.Module):
         B, C, H, W = z.shape
         p = self.patch_embedding.proj.kernel_size[0]
         assert H % p == 0 and W % p == 0, 'Latent dimensions must be divisible by patch size'
-        hist = self.history_encoder(h)
+        hist = h.flatten(1, 2) if self.stack_history else self.history_encoder(h)  # [B,K,C,H,W] -> [B,K*C,H,W]
         frame_tokens = self.pe(self.patch_embedding(torch.cat([z,hist], dim=1)))
         action_tokens = self.action_in(a) + self.action_pos
         proprio_tokens = self.proprio_in(o_next)[:, None] + self.proprio_pos
