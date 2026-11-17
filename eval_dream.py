@@ -25,6 +25,7 @@ import torch
 
 from eval_sim import MAX_STEPS, SETTLE_ACTION, find_task, observe, setup_libero
 from eval_wam import load
+from train_wm import noise_history
 from wam import wam_sample
 
 
@@ -40,6 +41,8 @@ def main():
     parser.add_argument('--parallel', type=int, default=10)
     parser.add_argument('--videos', type=int, default=3)
     parser.add_argument('--seed', type=int, default=0)
+    parser.add_argument('--history-noise', type=float, default=0.0,
+                        help='noise std added to the history at sampling time (models trained with history noise)')
     parser.add_argument('--anchor-every', type=int, default=0,
                         help='replace the imagined history/state with real ones every N steps (0: pure dream)')
     parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
@@ -73,7 +76,7 @@ def main():
         condition = lambda n: task_vector.expand(n, -1)
     else:
         condition = lambda n: torch.full((n,), settings['label_id'], dtype=torch.long, device=device)
-    suffix = f'_anchor{args.anchor_every}' if args.anchor_every else ''
+    suffix = (f'_anchor{args.anchor_every}' if args.anchor_every else '') + (f'_hn{args.history_noise:g}' if args.history_noise else '')
     out_dir = args.run_dir / 'wam' / f'dream_{Path(args.checkpoint).stem}{suffix}' / (args.task or task.name)
     out_dir.mkdir(parents=True, exist_ok=True)
     print(f'{suite_name} task {task_index}: "{prompt}" | {episodes} dreams of {horizon} steps, replan {args.replan}',
@@ -122,17 +125,19 @@ def main():
         done, ended, taken = [False] * n, [False] * n, [0] * n
         videos = [[] for _ in ids]
         t, since = 0, 0
+        level = torch.full((n,), args.history_noise, device=device)
+        noisy = lambda h: noise_history(h, level, generator) if args.history_noise > 0 else h
         while t < horizon and not all(ended):
             _, plan, _ = wam_sample(model, frame_shape, (n, chunk, len(a_mean)), len(o_mean), alpha_bars,
-                                    settings['sample_steps'], 'policy', condition(n), history, past, state,
-                                    generator=generator)
+                                    settings['sample_steps'], 'policy', condition(n), noisy(history), past, state,
+                                    hn=level, generator=generator)
             plan = ((plan * a_std + a_mean).clamp(-1, 1) - a_mean) / a_std  # executable range, normalized
             for k in range(min(args.replan, horizon - t)):
                 remaining = plan[:, k:]
                 actions = torch.cat([remaining, remaining[:, -1:].expand(-1, chunk - remaining.shape[1], -1)], dim=1)
                 z, _, next_state = wam_sample(model, frame_shape, actions.shape, len(o_mean), alpha_bars,
-                                              settings['sample_steps'], 'world', condition(n), history, past, state,
-                                              actions=actions, generator=generator)
+                                              settings['sample_steps'], 'world', condition(n), noisy(history), past,
+                                              state, hn=level, actions=actions, generator=generator)
                 dream = decode(z).cpu()
                 dream_state = (next_state * o_std + o_mean).cpu()
                 executed = (plan[:, k] * a_std + a_mean).cpu().numpy()
@@ -182,7 +187,8 @@ def main():
     mean_pixel_100 = float(pixel[:100].sum() / counts[:100].sum())
     report = {'run_dir': str(args.run_dir), 'checkpoint': args.checkpoint, 'checkpoint_epoch': checkpoint['epoch'],
               'suite': suite_name, 'task_index': task_index, 'prompt': prompt, 'horizon': horizon,
-              'replan': args.replan, 'anchor_every': args.anchor_every, 'episodes': len(results),
+              'replan': args.replan, 'anchor_every': args.anchor_every, 'history_noise': args.history_noise,
+              'episodes': len(results),
               'success_rate': success, 'mean_pixel_mse_first_100_steps': mean_pixel_100,
               'pixel_mse_by_steps_since_anchor': since_curve,
               'pixel_mse_per_step': pixel_curve, 'state_mse_per_step': state_curve,

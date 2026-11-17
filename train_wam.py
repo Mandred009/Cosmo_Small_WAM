@@ -36,6 +36,7 @@ class WAMDataset(WorldModelDataset):
             for episode_index in range(len(self.episodes)):
                 self.windows.extend((episode_index, s) for s in range(-(self.history_len - 1), 0))
         self.pad_action = None  # normalized no-op action, set by the trainer
+        self.self_forcing = False  # set by the trainer for the training split
         self.action_chunk = action_chunk
         # Play data (random actions) trains only the world-model outputs: its actions are
         # inputs (clean), its action loss is masked, and it gets the neutral instruction.
@@ -47,9 +48,8 @@ class WAMDataset(WorldModelDataset):
                 episode['prompt'] = str(data['prompt'])
         self.text_table = None
 
-    def __getitem__(self, index):
-        episode_index, start = self.windows[index]
-        episode = self.episodes[episode_index]
+    def _window(self, episode, start):
+        """Inputs and targets for history frames start..start+K-1 (start may be negative: padded)."""
         end = start + self.history_len
         actions = episode['actions']
         chunk = actions[end - 1:end - 1 + self.action_chunk]
@@ -63,9 +63,22 @@ class WAMDataset(WorldModelDataset):
             history = episode['z'][torch.arange(start, end).clamp_min(0)]
             past = actions[torch.arange(start, end - 1).clamp_min(0)].clone()
             past[:-start] = self.pad_action  # the first -start past actions precede the episode
-        item = {'z': episode['z'][end], 'history': history,
+        return {'z': episode['z'][end], 'history': history,
                 'past_actions': past, 'proprio': episode['proprio'][end - 1],
                 'next_proprio': episode['proprio'][end], 'actions': chunk, 'action_mask': mask}
+
+    def __getitem__(self, index):
+        episode_index, start = self.windows[index]
+        episode = self.episodes[episode_index]
+        item = self._window(episode, start)
+        if self.self_forcing:
+            # The window one step earlier, from which the trainer regenerates the most recent
+            # history frame (and current state) with the model itself.
+            ok = start - 1 >= -(self.history_len - 1)
+            prev = self._window(episode, start - 1 if ok else start)
+            item.update({'prev_history': prev['history'], 'prev_past_actions': prev['past_actions'],
+                         'prev_proprio': prev['proprio'], 'prev_actions': prev['actions'],
+                         'self_forcing_ok': torch.tensor(float(ok))})
         if self.text_table is not None:
             text = self.text_table[episode['prompt']]
             item['text'] = torch.zeros_like(text) if self.play else text  # 0 = mean instruction
@@ -115,12 +128,27 @@ def run_epoch(model, loader, alpha_bars, device, settings, seed, optimizer=None,
                 noise = torch.randn(x0.shape, device=device, generator=generator)
                 noisy[key] = ab.sqrt() * x0 + (1 - ab).sqrt() * noise
                 targets[key] = ab.sqrt() * noise - (1 - ab).sqrt() * x0  # v-prediction
-            history, level = batch['history'], torch.zeros(B, device=device)
+            history, proprio, level = batch['history'], batch['proprio'], torch.zeros(B, device=device)
+            labels = task_condition(batch, settings, device)
+            if training and settings.get('self_forcing_prob', 0) > 0:
+                # Self-forcing: for some samples the most recent history frame and the current
+                # state are the model's own prediction from the window one step earlier, so it
+                # learns to continue from its imperfect outputs as it must in a dream.
+                rows = ((torch.rand(B, device=device) < settings['self_forcing_prob'])
+                        & (batch['self_forcing_ok'] > 0)).nonzero().squeeze(1)
+                if len(rows):
+                    with torch.no_grad():
+                        z_hat, _, o_hat = wam_sample(
+                            model, batch['z'][rows].shape, batch['actions'][rows].shape, proprio.shape[-1],
+                            alpha_bars, settings['self_forcing_steps'], 'world', labels[rows],
+                            batch['prev_history'][rows], batch['prev_past_actions'][rows],
+                            batch['prev_proprio'][rows], actions=batch['prev_actions'][rows])
+                    history, proprio = history.clone(), proprio.clone()
+                    history[rows, -1], proprio[rows] = z_hat, o_hat
             if training:
                 history, level = augment_history(history, settings)
-            labels = task_condition(batch, settings, device)
             v_z, v_a, v_o = model(noisy['z'], noisy['actions'], noisy['next_proprio'], t_obs, t_act,
-                                  labels, history, batch['past_actions'], batch['proprio'], level)
+                                  labels, history, batch['past_actions'], proprio, level)
             frame_loss = F.mse_loss(v_z, targets['z'])
             mask = batch['action_mask'][..., None]
             action_loss = ((v_a - targets['actions']) ** 2 * mask).sum() / (mask.sum().clamp_min(1) * v_a.shape[-1])
@@ -269,6 +297,7 @@ def main():
     play_data = (WAMDataset(vae, play_files, settings, K, device, max_windows, action_chunk=chunk, play=True)
                  if play_files else None)
     datasets = [data for data in (train_data, val_data, test_data, play_data) if data is not None]
+    train_data.self_forcing = settings.get('self_forcing_prob', 0) > 0
 
     # Normalize latents (one global mean/std) and actions/states (per dimension) with
     # training statistics only; the checkpoint keeps them for sampling and evaluation.
@@ -320,8 +349,15 @@ def main():
           f'{"instruction embeddings" if instructions is not None else "task ID"}', flush=True)
 
     model = WAMDiT(**model_config).to(device)
+    if settings.get('init_checkpoint'):
+        # Fine-tune: start from a previous run's weights (raw for training, EMA for the average).
+        init = torch.load(settings['init_checkpoint'], map_location=device, weights_only=False)
+        model.load_state_dict(init['raw_model_state_dict'] or init['model_state_dict'])
+        print(f"Initialized from {settings['init_checkpoint']} (epoch {init['epoch']})", flush=True)
     ema_decay = settings['ema_decay']
     ema = copy.deepcopy(model).eval().requires_grad_(False) if ema_decay > 0 else None
+    if ema is not None and settings.get('init_checkpoint'):
+        ema.load_state_dict(init['model_state_dict'])
     eval_model = ema if ema is not None else model
     params = {'wam': count_params(model), 'vae_frozen': count_params(vae)}
     print(f"WAM params: {params['wam']}")

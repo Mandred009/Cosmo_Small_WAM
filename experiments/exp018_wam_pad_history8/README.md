@@ -67,3 +67,21 @@ Evaluated with best.pt (`eval_sim.py`, `eval_dream.py` incl. `--anchor-every 20`
 ## Conclusion and next steps
 
 Best variant so far: 100% closed loop on task 10 and the most valid dreamed plans. Frame drift is unchanged, so self-forcing (training on own rollouts) remains the next step for image fidelity; start padding and K=8 should be the base recipe for it.
+
+## Inference history-noise sweep (`eval_dream.py --history-noise`, best.pt)
+
+The model is trained with history noise U(0, 0.7) and its level as conditioning; evaluations
+used noise 0. Does adding noise at sampling time help dreams? 20 dreams per task, plus
+re-anchoring every 20 on 10 dreams per task.
+
+| Inference noise | bowl: pixel MSE step 30 | bowl: dream validity | milk: pixel MSE step 30 | milk: dream validity | pixel MSE 10 steps after an anchor, bowl / milk |
+| ---: | ---: | ---: | ---: | ---: | --- |
+| 0 | 0.0061 | 100% | 0.0033 | 75% | 0.0035 / 0.0020 |
+| 0.05 | 0.0062 | 90% | 0.0033 | 30% | 0.0035 / 0.0020 |
+| 0.1 | 0.0062 | 85% | 0.0033 | 35% | 0.0034 / 0.0020 |
+| 0.2 | 0.0061 | 95% | 0.0033 | 35% | 0.0035 / 0.0020 |
+
+Frame error is identical at every level: the model is conditioned on the noise level and
+absorbs it, so inference noise gives no robustness. It lowers the validity of dreamed
+milk plans (75% → 30-35%; bowl unchanged within noise). Keep inference noise at 0.
+

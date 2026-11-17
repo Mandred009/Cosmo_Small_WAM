@@ -82,3 +82,6 @@ wam:
     play_data_dir: null  # WAM: play episodes (collect_play.py) mixed into training, world-model mode only.
     save_every: null  # WAM: also save EMA-only checkpoints every N epochs (epoch_NNN.pt).
     start_padding: false  # WAM: add K-1 windows per episode padded with the first frame and no-op past actions.
+    init_checkpoint: null  # WAM: fine-tune from this checkpoint (raw weights; EMA from its sampling weights).
+    self_forcing_prob: 0.0  # WAM: share of samples whose latest history frame/state is the model's own prediction.
+    self_forcing_steps: 4  # WAM: DDIM steps used to generate that frame (no gradient).
