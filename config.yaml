@@ -61,6 +61,7 @@ wam:
     time_embedding: "learned"  # "learned" (one row per timestep) or "sinusoidal" (DiT: sin/cos + MLP).
     action_chunk: 8  # WAM: future actions predicted per step (train_wam.py).
     history_encoder: "conv"  # WAM: "conv" (1x1 convs to one C-channel map) or "stack" (all history channels to the patch embedding).
+    frame_chunk: 1  # WAM: future frames generated jointly per step (stacked as channels).
   train:
     output_dir: "runs/wm"  # Other training/diffusion settings inherit from dit.
     latent_source: "sample"  # Encode frames as posterior "sample" or deterministic "mean".

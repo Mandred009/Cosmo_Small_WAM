@@ -91,7 +91,7 @@ class WAMDiT(nn.Module):
     def __init__(self, d_model:int, heads:int, seq_len:int, dropout:float, no_dit_blocks:int, in_channels_z:int,
                  patch_size:int, num_timesteps:int, num_labels:int, no_actions:int, obs_len:int, history_len:int,
                  time_embedding:str='sinusoidal', history_noise:bool=False, action_chunk:int=8, text_dim:int=0,
-                 history_encoder:str='conv'):
+                 history_encoder:str='conv', frame_chunk:int=1):
         super().__init__()
         self.pe = PositionEncoding(d_model, seq_len)
         if time_embedding == 'learned':
@@ -112,14 +112,17 @@ class WAMDiT(nn.Module):
         # 'stack' feeds all K frames' channels straight into the patch embedding.
         self.stack_history = history_encoder == 'stack'
         history_channels = history_len*in_channels_z if self.stack_history else in_channels_z
-        self.patch_embedding = PatchEmbedding(in_channels_z + history_channels, d_model, patch_size)
+        # frame_chunk F > 1: the next F frames are generated jointly, stacked as channels
+        # (same 64 tokens), with one next-state token per frame.
+        self.frame_chunk = frame_chunk
+        self.patch_embedding = PatchEmbedding(frame_chunk*in_channels_z + history_channels, d_model, patch_size)
 
         # Noisy action chunk and noisy next state enter as extra tokens.
         self.action_chunk = action_chunk
         self.action_in = nn.Linear(no_actions, d_model)
         self.action_pos = nn.Parameter(torch.randn(1, action_chunk, d_model) * 0.02)
         self.proprio_in = nn.Linear(obs_len, d_model)
-        self.proprio_pos = nn.Parameter(torch.randn(1, 1, d_model) * 0.02)
+        self.proprio_pos = nn.Parameter(torch.randn(1, frame_chunk, d_model) * 0.02)
 
         self.Dit_backbone = nn.ModuleList([
             DiT_Block(d_model, heads, seq_len, dropout)
@@ -128,7 +131,7 @@ class WAMDiT(nn.Module):
 
         self.layer_norm = nn.LayerNorm(d_model)
         self.out_layer = nn.Linear(
-            d_model, patch_size * patch_size * in_channels_z
+            d_model, patch_size * patch_size * frame_chunk * in_channels_z
         )
         self.action_out = nn.Linear(d_model, no_actions)
         self.proprio_out = nn.Linear(d_model, obs_len)
@@ -162,7 +165,8 @@ class WAMDiT(nn.Module):
         hist = h.flatten(1, 2) if self.stack_history else self.history_encoder(h)  # [B,K,C,H,W] -> [B,K*C,H,W]
         frame_tokens = self.pe(self.patch_embedding(torch.cat([z,hist], dim=1)))
         action_tokens = self.action_in(a) + self.action_pos
-        proprio_tokens = self.proprio_in(o_next)[:, None] + self.proprio_pos
+        states = o_next if o_next.dim() == 3 else o_next[:, None]  # [B, F, obs]
+        proprio_tokens = self.proprio_in(states) + self.proprio_pos
         n_frame = frame_tokens.shape[1]
         x = torch.cat([frame_tokens, action_tokens, proprio_tokens], dim=1)
 
@@ -184,7 +188,7 @@ class WAMDiT(nn.Module):
         out = out.reshape(B, C, H, W)
 
         actions = self.action_out(x[:, n_frame:n_frame + self.action_chunk])
-        proprio = self.proprio_out(x[:, -1])
+        proprio = self.proprio_out(x[:, -self.frame_chunk:]).reshape(o_next.shape)
         return out, actions, proprio
 
 
@@ -202,13 +206,16 @@ def wam_sample(model, frame_shape, action_shape, proprio_dim, alpha_bars, steps,
     mode 'world':  actions given (clean, t_act=0); generate next frame + next state.
     mode 'policy': observations held at maximum noise; generate the action chunk.
     mode 'joint':  generate frame, next state and actions together.
-    Returns (frame, actions, next_state); unused outputs are None.
+    frame_shape is one frame [B,C,H,W]; with frame_chunk F the frame output is [B,F*C,H,W]
+    and the next state [B,F,obs]. Returns (frame, actions, next_state); unused outputs are None.
     """
     device = alpha_bars.device
     B, T = frame_shape[0], len(alpha_bars)
     timesteps = torch.linspace(T - 1, 0, steps, device=device).round().long()
     randn = lambda shape: torch.randn(shape, device=device, generator=generator)
-    z, o_next = randn(frame_shape), randn((B, proprio_dim))
+    F = model.frame_chunk
+    z = randn((B, F * frame_shape[1], *frame_shape[2:]))
+    o_next = randn((B, F, proprio_dim) if F > 1 else (B, proprio_dim))
     a = actions.clone() if mode == 'world' else randn(action_shape)
     obs_fixed_t = torch.full((B,), T - 1, device=device, dtype=torch.long)
     clean_t = torch.zeros(B, device=device, dtype=torch.long)

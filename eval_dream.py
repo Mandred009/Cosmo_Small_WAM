@@ -76,7 +76,9 @@ def main():
         condition = lambda n: task_vector.expand(n, -1)
     else:
         condition = lambda n: torch.full((n,), settings['label_id'], dtype=torch.long, device=device)
-    suffix = (f'_anchor{args.anchor_every}' if args.anchor_every else '') + (f'_hn{args.history_noise:g}' if args.history_noise else '')
+    suffix = ((f'_anchor{args.anchor_every}' if args.anchor_every else '')
+              + (f'_hn{args.history_noise:g}' if args.history_noise else '')
+              + (f'_replan{args.replan}' if args.replan != 4 else ''))
     out_dir = args.run_dir / 'wam' / f'dream_{Path(args.checkpoint).stem}{suffix}' / (args.task or task.name)
     out_dir.mkdir(parents=True, exist_ok=True)
     print(f'{suite_name} task {task_index}: "{prompt}" | {episodes} dreams of {horizon} steps, replan {args.replan}',
@@ -132,12 +134,18 @@ def main():
                                     settings['sample_steps'], 'policy', condition(n), noisy(history), past, state,
                                     hn=level, generator=generator)
             plan = ((plan * a_std + a_mean).clamp(-1, 1) - a_mean) / a_std  # executable range, normalized
+            F = model.frame_chunk
             for k in range(min(args.replan, horizon - t)):
-                remaining = plan[:, k:]
-                actions = torch.cat([remaining, remaining[:, -1:].expand(-1, chunk - remaining.shape[1], -1)], dim=1)
-                z, _, next_state = wam_sample(model, frame_shape, actions.shape, len(o_mean), alpha_bars,
-                                              settings['sample_steps'], 'world', condition(n), noisy(history), past,
-                                              state, hn=level, actions=actions, generator=generator)
+                if F == 1 or k % F == 0:
+                    remaining = plan[:, k:]
+                    actions = torch.cat([remaining, remaining[:, -1:].expand(-1, chunk - remaining.shape[1], -1)], dim=1)
+                    frames, _, states = wam_sample(model, frame_shape, actions.shape, len(o_mean), alpha_bars,
+                                                   settings['sample_steps'], 'world', condition(n), noisy(history),
+                                                   past, state, hn=level, actions=actions, generator=generator)
+                # A chunked model returns F frames/states per call; use them one step at a time.
+                C = frame_shape[1]
+                z = frames[:, (k % F) * C:(k % F + 1) * C]
+                next_state = states[:, k % F] if F > 1 else states
                 dream = decode(z).cpu()
                 dream_state = (next_state * o_std + o_mean).cpu()
                 executed = (plan[:, k] * a_std + a_mean).cpu().numpy()

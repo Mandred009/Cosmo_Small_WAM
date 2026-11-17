@@ -37,6 +37,7 @@ class WAMDataset(WorldModelDataset):
                 self.windows.extend((episode_index, s) for s in range(-(self.history_len - 1), 0))
         self.pad_action = None  # normalized no-op action, set by the trainer
         self.self_forcing = False  # set by the trainer for the training split
+        self.frame_chunk = 1  # frames predicted per step, set by the trainer
         self.action_chunk = action_chunk
         # Play data (random actions) trains only the world-model outputs: its actions are
         # inputs (clean), its action loss is masked, and it gets the neutral instruction.
@@ -63,9 +64,19 @@ class WAMDataset(WorldModelDataset):
             history = episode['z'][torch.arange(start, end).clamp_min(0)]
             past = actions[torch.arange(start, end - 1).clamp_min(0)].clone()
             past[:-start] = self.pad_action  # the first -start past actions precede the episode
-        return {'z': episode['z'][end], 'history': history,
+        # Targets: the next F frames and states (F = frame_chunk), padded with the last
+        # frame past the episode end and masked out of the loss.
+        F, last = self.frame_chunk, len(episode['z']) - 1
+        target = torch.arange(end, end + F).clamp_max(last)
+        frames, states = episode['z'][target], episode['proprio'][target]
+        if F == 1:
+            frames, states = frames[0], states[0]
+        else:
+            frames = frames.flatten(0, 1)  # [F*C, H, W]
+        return {'z': frames, 'history': history,
                 'past_actions': past, 'proprio': episode['proprio'][end - 1],
-                'next_proprio': episode['proprio'][end], 'actions': chunk, 'action_mask': mask}
+                'next_proprio': states, 'actions': chunk, 'action_mask': mask,
+                'frame_mask': (torch.arange(end, end + F) <= last).float()}
 
     def __getitem__(self, index):
         episode_index, start = self.windows[index]
@@ -149,10 +160,12 @@ def run_epoch(model, loader, alpha_bars, device, settings, seed, optimizer=None,
                 history, level = augment_history(history, settings)
             v_z, v_a, v_o = model(noisy['z'], noisy['actions'], noisy['next_proprio'], t_obs, t_act,
                                   labels, history, batch['past_actions'], proprio, level)
-            frame_loss = F.mse_loss(v_z, targets['z'])
+            frames = batch['frame_mask']  # [B, F]: 0 for padding past the episode end
+            per_frame = lambda v, t: ((v - t) ** 2).reshape(B, frames.shape[1], -1).mean(-1)
+            frame_loss = (per_frame(v_z, targets['z']) * frames).sum() / frames.sum()
             mask = batch['action_mask'][..., None]
             action_loss = ((v_a - targets['actions']) ** 2 * mask).sum() / (mask.sum().clamp_min(1) * v_a.shape[-1])
-            proprio_loss = F.mse_loss(v_o, targets['next_proprio'])
+            proprio_loss = (per_frame(v_o, targets['next_proprio']) * frames).sum() / frames.sum()
             loss = (frame_loss + settings['action_loss_weight'] * action_loss
                     + settings['proprio_loss_weight'] * proprio_loss)
             if not torch.isfinite(loss):
@@ -177,7 +190,9 @@ def evaluate_modes(model, vae, data, alpha_bars, settings, stats, seed, writer, 
     batch = {key: torch.stack([data[i][key] for i in indices]).to(device) for key in data[0]}
     B = len(indices)
     common = dict(l=task_condition(batch, settings, device), h=batch['history'], a_past=batch['past_actions'], o=batch['proprio'])
-    shapes = (batch['z'].shape, batch['actions'].shape, batch['proprio'].shape[-1])
+    frame_shape = batch['history'].shape[:1] + batch['history'].shape[2:]  # one frame [B,C,H,W]
+    C = frame_shape[1]
+    shapes = (frame_shape, batch['actions'].shape, batch['proprio'].shape[-1])
     a_std, o_std = stats['action_std'].to(device), stats['proprio_std'].to(device)
     mask = batch['action_mask'][..., None]
     action_mse = lambda a: (((a - batch['actions']) * a_std) ** 2 * mask).sum().item() / (mask.sum().item() * a.shape[-1])
@@ -198,14 +213,15 @@ def evaluate_modes(model, vae, data, alpha_bars, settings, stats, seed, writer, 
             world_frames = z
     # Baselines: repeat the last past action over the chunk; keep the current state.
     results['action_mse_raw/repeat_last'] = action_mse(batch['past_actions'][:, -1:].expand_as(batch['actions']))
-    results['next_proprio_mse_raw/keep_current'] = proprio_mse(batch['proprio'])
-    results['latent_mse/copy_last'] = F.mse_loss(batch['history'][:, -1], batch['z']).item()
+    current = batch['proprio'] if batch['next_proprio'].dim() == 2 else batch['proprio'][:, None].expand_as(batch['next_proprio'])
+    results['next_proprio_mse_raw/keep_current'] = proprio_mse(current)
+    results['latent_mse/copy_last'] = F.mse_loss(batch['history'][:, -1], batch['z'][:, :C]).item()
     for name, value in results.items():
         writer.add_scalar(f'{prefix}/{name}', value, epoch)
     # Image: decoded last history | target | world-mode prediction, for four windows.
     mean, std = [value.to(device) for value in stats['latent']]
     decode = lambda z: vae.decoder(z[:4] * std + mean).clamp(0, 1)
-    frames = [decode(batch['history'][:, -1]), decode(batch['z']), decode(world_frames)]
+    frames = [decode(batch['history'][:, -1]), decode(batch['z'][:, :C]), decode(world_frames[:, :C])]
     grid = torch.cat([torch.cat(row, dim=2) for row in zip(*frames)], dim=1).cpu()
     writer.add_image(f'{prefix}/last_target_world_prediction', grid, epoch)
     Image.fromarray((grid.permute(1, 2, 0) * 255).round().byte().numpy()).save(path)
@@ -221,6 +237,7 @@ def build_config(full_config):
                   'time_embedding': wm['model'].get('time_embedding', 'sinusoidal'),
                   'history_noise': wm.get('train', {}).get('history_noise_max', 0) > 0,
                   'history_encoder': wm['model'].get('history_encoder', 'conv'),
+                  'frame_chunk': wm['model'].get('frame_chunk', 1),
                   'action_chunk': wm['model'].get('action_chunk', 8)},
         'diffusion': {**base['diffusion'], **wm.get('diffusion', {})},
         'train': {**base['train'], 'output_dir': 'runs/wam', **wm.get('train', {}),
@@ -298,6 +315,10 @@ def main():
                  if play_files else None)
     datasets = [data for data in (train_data, val_data, test_data, play_data) if data is not None]
     train_data.self_forcing = settings.get('self_forcing_prob', 0) > 0
+    if train_data.self_forcing and model_config['frame_chunk'] > 1:
+        parser.error('self-forcing is implemented for frame_chunk 1 only')
+    for data in datasets:
+        data.frame_chunk = model_config['frame_chunk']
 
     # Normalize latents (one global mean/std) and actions/states (per dimension) with
     # training statistics only; the checkpoint keeps them for sampling and evaluation.
