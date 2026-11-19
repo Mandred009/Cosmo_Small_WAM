@@ -62,6 +62,16 @@ def main():
         print(f'  {suite} finished (exit {process.returncode})', flush=True)
 
     sim_dir = args.run_dir / 'wam' / f'sim_{Path(args.checkpoint).stem}_{args.mode}_replan4'
+    # Parallel suites occasionally crash while creating rendering contexts (EGL contention);
+    # rerun any task without results, one at a time.
+    for suite, entries in ([] if args.summary_only else sorted(by_suite.items())):
+        for _, name in sorted(entries):
+            if not (sim_dir / name / 'sim_metrics.json').exists():
+                print(f'  rerunning {name} (no results)', flush=True)
+                with open(out_dir / f'rerun_{name}.log', 'w') as log:
+                    subprocess.run([sys.executable, 'eval_sim.py', str(args.run_dir), '--checkpoint', args.checkpoint,
+                                    '--mode', args.mode, '--task', name, '--episodes', str(args.episodes),
+                                    '--videos', str(args.videos)], stdout=log, stderr=subprocess.STDOUT)
     summary = {'run_dir': str(args.run_dir), 'checkpoint': args.checkpoint, 'checkpoint_epoch': checkpoint['epoch'],
                'mode': args.mode, 'episodes_per_task': args.episodes, 'suites': {}}
     lines = [f'| Suite | Task | Split | Success |', '| --- | --- | --- | ---: |']

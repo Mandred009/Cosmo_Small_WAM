@@ -1,6 +1,6 @@
 # exp025: 8-frame chunks + history dropout
 
-**Status:** done (best world model so far)
+**Status:** done (best world model and best policy: LIBERO 81.4%)
 **Date:** 2026-11-18
 **Builds on:** exp024 (8-frame chunks) and exp021 (history dropout 0.2), both from exp018
 
@@ -57,3 +57,80 @@ meaningful, because anchors fall mid-chunk; see exp024.)
 Recommended recipe: exp018 + `frame_chunk: 8` + `history_dropout: 0.2` (this config).
 Next: self-forcing fine-tune on top (needs self-forcing for frame chunks), simulator
 benchmark of this model's policy, then release prep / SO-101.
+
+## Full LIBERO benchmark (36 training tasks × 50 episodes, policy mode, best.pt)
+
+```bash
+.venv/bin/python benchmark_sim.py runs/exp025_wam_chunk8_dropout --checkpoint best.pt --mode policy
+```
+
+Same protocol as exp013. One task (alphabet soup, object) crashed while creating environments
+and was rerun automatically (new in `benchmark_sim.py`).
+
+| Suite | exp013 | **exp025** |
+| --- | ---: | ---: |
+| libero_spatial | 57.8% | **84.2%** |
+| libero_goal | 72.2% | **89.3%** |
+| libero_10 | 49.1% | **57.8%** |
+| libero_object | 94.0% | **94.4%** |
+| **all 36 training tasks** | 68.3% | **81.4%** |
+
+Per task:
+
+| Suite | Task | Split | Success |
+| --- | --- | --- | ---: |
+| libero_10 | 0: put both the alphabet soup and the tomato sauce in the basket | train | 22/50 = 44% |
+| libero_10 | 1: put both the cream cheese box and the butter in the basket | train | 39/50 = 78% |
+| libero_10 | 2: turn on the stove and put the moka pot on it | train | 30/50 = 60% |
+| libero_10 | 3: put the black bowl in the bottom drawer of the cabinet and close it | train | 37/50 = 74% |
+| libero_10 | 4: put the white mug on the left plate and put the yellow and white mug on the right plate | train | 16/50 = 32% |
+| libero_10 | 5: pick up the book and place it in the back compartment of the caddy | train | 45/50 = 90% |
+| libero_10 | 6: put the white mug on the plate and put the chocolate pudding to the right of the plate | train | 15/50 = 30% |
+| libero_10 | 7: put both the alphabet soup and the cream cheese box in the basket | train | 30/50 = 60% |
+| libero_10 | 9: put the yellow and white mug in the microwave and close it | train | 26/50 = 52% |
+| libero_goal | 0: open the middle drawer of the cabinet | train | 47/50 = 94% |
+| libero_goal | 1: put the bowl on the stove | train | 47/50 = 94% |
+| libero_goal | 3: open the top drawer and put the bowl inside | train | 45/50 = 90% |
+| libero_goal | 4: put the bowl on top of the cabinet | train | 43/50 = 86% |
+| libero_goal | 5: push the plate to the front of the stove | train | 49/50 = 98% |
+| libero_goal | 6: put the cream cheese in the bowl | train | 37/50 = 74% |
+| libero_goal | 7: turn on the stove | train | 50/50 = 100% |
+| libero_goal | 8: put the bowl on the plate | train | 47/50 = 94% |
+| libero_goal | 9: put the wine bottle on the rack | train | 37/50 = 74% |
+| libero_object | 0: pick up the alphabet soup and place it in the basket | train | 45/50 = 90% |
+| libero_object | 1: pick up the cream cheese and place it in the basket | train | 49/50 = 98% |
+| libero_object | 2: pick up the salad dressing and place it in the basket | train | 47/50 = 94% |
+| libero_object | 3: pick up the bbq sauce and place it in the basket | train | 44/50 = 88% |
+| libero_object | 5: pick up the tomato sauce and place it in the basket | train | 47/50 = 94% |
+| libero_object | 6: pick up the butter and place it in the basket | train | 50/50 = 100% |
+| libero_object | 7: pick up the milk and place it in the basket | train | 45/50 = 90% |
+| libero_object | 8: pick up the chocolate pudding and place it in the basket | train | 49/50 = 98% |
+| libero_object | 9: pick up the orange juice and place it in the basket | train | 49/50 = 98% |
+| libero_spatial | 0: pick up the black bowl between the plate and the ramekin and place it on the plate | train | 44/50 = 88% |
+| libero_spatial | 1: pick up the black bowl next to the ramekin and place it on the plate | train | 43/50 = 86% |
+| libero_spatial | 2: pick up the black bowl from table center and place it on the plate | train | 48/50 = 96% |
+| libero_spatial | 3: pick up the black bowl on the cookie box and place it on the plate | train | 44/50 = 88% |
+| libero_spatial | 4: pick up the black bowl in the top drawer of the wooden cabinet and place it on the plate | train | 37/50 = 74% |
+| libero_spatial | 6: pick up the black bowl next to the cookie box and place it on the plate | train | 43/50 = 86% |
+| libero_spatial | 7: pick up the black bowl on the stove and place it on the plate | train | 37/50 = 74% |
+| libero_spatial | 8: pick up the black bowl next to the plate and place it on the plate | train | 44/50 = 88% |
+| libero_spatial | 9: pick up the black bowl on the wooden cabinet and place it on the plate | train | 39/50 = 78% |
+
+| Suite | Training tasks | Success (training tasks) |
+| --- | ---: | ---: |
+| libero_10 | 9 | 57.8% |
+| libero_goal | 9 | 89.3% |
+| libero_object | 9 | 94.4% |
+| libero_spatial | 9 | 84.2% |
+| **all** | 36 | **81.4%** |
+
+- **+13.1 points overall.** The world-model improvements also made a much better policy.
+  Spatial (+26) and goal (+17) gain most. "Put the wine bottle on the rack" goes from 0%
+  to 74%, and every spatial task improves by 10-54 points.
+- exp025 differs from exp013 in four ways: 8-frame history, start padding, 8-frame chunks and
+  history dropout. The benchmark cannot attribute the gain to one of them. exp018 (8-frame
+  history + start padding only) was benchmarked only on task 10, where both are near the
+  ceiling. A full benchmark of exp018 (~3 h) would separate the history/padding effect from
+  chunks + dropout.
+- Weakest remaining: two-object libero_10 tasks (30-60%) and the microwave task (52%).
+
