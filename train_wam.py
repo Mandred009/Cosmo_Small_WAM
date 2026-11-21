@@ -3,8 +3,10 @@ robot states and a chunk of future actions, conditioned on history frames, past 
 the current state and the task instruction. Settings: the `wam` section of the config."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import copy
 from datetime import datetime
+import hashlib
 from pathlib import Path
 import time
 
@@ -35,10 +37,15 @@ class WAMDataset(Dataset):
         self.history_len, self.frame_chunk, self.action_chunk = history_len, frame_chunk, action_chunk
         self.episodes, self.windows, self.files = [], [], []
         self.pad_action = self.text_table = None  # set by the trainer after normalization
-        for path in files:
-            if max_windows is not None and len(self.windows) >= max_windows:
-                break
-            episode = load_episode(path, settings, vae, device)
+        if max_windows is not None:  # quick tests: roughly enough episodes for max_windows
+            files = files[:max(1, max_windows // 100)]
+        episodes = []
+        with ThreadPoolExecutor(16) as pool:  # files load in parallel (bounded batches); encoding uses one GPU
+            for i in range(0, len(files), 32):
+                batch = files[i:i + 32]
+                for raw, path in zip(pool.map(lambda p: read_episode(p, settings), batch), batch):
+                    episodes.append(encode_episode(raw, path, settings, vae, device))
+        for path, episode in zip(files, episodes):
             transitions = len(episode['actions'])
             # No episode boundary inside the history; a terminal target is allowed.
             starts = [s for s in range(transitions - history_len + 1) if not episode['ends'][s:s + history_len - 1].any()]
@@ -69,17 +76,27 @@ class WAMDataset(Dataset):
             past = actions[torch.arange(start, end - 1).clamp_min(0)].clone()
             past[:-start] = self.pad_action  # the first -start past actions precede the episode
         target = torch.arange(end, end + self.frame_chunk)
-        frames, states = episode['z'][target.clamp_max(last)], episode['proprio'][target.clamp_max(last)]
+        frames, states = episode['z'][target.clamp_max(last)].float(), episode['proprio'][target.clamp_max(last)]
+        history = history.float()  # latents are cached in float16
         return {'z': frames.flatten(0, 1), 'next_proprio': states, 'frame_mask': (target <= last).float(),
                 'history': history, 'past_actions': past, 'proprio': episode['proprio'][end - 1],
                 'actions': chunk, 'action_mask': action_mask, 'text': self.text_table[episode['prompt']]}
 
 
-@torch.no_grad()
-def load_episode(path, settings, vae, device):
-    """One episode: VAE mean latents of its frames, actions, robot states and instruction."""
+def latent_cache_path(path, settings):
+    """Where an episode's latents are cached for the configured VAE (or None: no cache)."""
+    if not settings.get('latent_cache'):
+        return None
+    vae_id = hashlib.sha1(str(Path(settings['vae_checkpoint']).resolve()).encode()).hexdigest()[:10]
+    relative = Path(path).resolve().relative_to(Path(settings['data_dir']).resolve())
+    return Path(settings['latent_cache']) / vae_id / relative.with_suffix('.npy')
+
+
+def read_episode(path, settings):
+    """An episode's arrays; frames only if its latents are not cached yet."""
+    cache = latent_cache_path(path, settings)
     with np.load(path, allow_pickle=False) as data:
-        frames = data[settings['camera']]
+        frames = None if cache is not None and cache.exists() else data[settings['camera']]
         actions = torch.from_numpy(data['actions'].copy()).float()
         if settings['proprio_source'] == 'state':  # recorded state as is (LeRobot: joints + gripper)
             proprio = data['state']
@@ -89,16 +106,31 @@ def load_episode(path, settings, vae, device):
         proprio = torch.from_numpy(np.asarray(proprio, dtype=np.float32))
         ends = data['dones'] | data['truncated']
         prompt = str(data['prompt'])
-    if len(frames) != len(actions) + 1 or len(proprio) != len(frames):
+    if len(proprio) != len(actions) + 1 or (frames is not None and len(frames) != len(proprio)):
         raise ValueError(f'{path}: need T actions and T+1 frames/states')
     if settings.get('relative_actions'):
         # Targets relative to the current state: deltas transfer across differently calibrated arms.
         actions = actions - proprio[:-1]
+    return {'frames': frames, 'actions': actions, 'proprio': proprio, 'ends': ends, 'prompt': prompt}
+
+
+@torch.no_grad()
+def encode_episode(raw, path, settings, vae, device):
+    """Replace an episode's frames by VAE mean latents (float16), reading/writing the cache."""
+    cache = latent_cache_path(path, settings)
+    frames = raw.pop('frames')
+    if frames is None:
+        raw['z'] = torch.from_numpy(np.load(cache))
+        return raw
     latents = []
     for start in range(0, len(frames), 64):
         images = torch.from_numpy(frames[start:start + 64].copy()).permute(0, 3, 1, 2).float().to(device) / 255
-        latents.append(vae.encoder(images)[0].cpu())  # the mean: deterministic
-    return {'z': torch.cat(latents), 'actions': actions, 'proprio': proprio, 'ends': ends, 'prompt': prompt}
+        latents.append(vae.encoder(images)[0].half().cpu())  # the mean: deterministic
+    raw['z'] = torch.cat(latents)
+    if cache is not None:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        np.save(cache, raw['z'].numpy())
+    return raw
 
 
 def augment_history(history, settings):
@@ -262,16 +294,19 @@ def main():
     # one global mean/std for latents; per dimension for actions and states (std floor 0.01
     # so a dimension that barely varies in training cannot blow up unseen data); instruction
     # embeddings centered on the training tasks' mean (raw cosine between tasks is 0.8-0.99).
-    latents = torch.cat([e['z'] for e in train_data.episodes])
+    # Latent mean/std accumulated in float64 per episode (the float16 cache can be large).
+    count = sum(e['z'].numel() for e in train_data.episodes)
+    mean = sum(e['z'].double().sum() for e in train_data.episodes) / count
+    std = (sum(((e['z'].double() - mean) ** 2).sum() for e in train_data.episodes) / count).sqrt()
     actions = torch.cat([e['actions'] for e in train_data.episodes])
     states = torch.cat([e['proprio'] for e in train_data.episodes])
     train_text = torch.stack([instructions[p] for p in sorted({e['prompt'] for e in train_data.episodes})])
-    stats = {'latent': (latents.mean(), latents.std(unbiased=False).clamp_min(1e-6)),
+    stats = {'latent': (mean.float(), std.float().clamp_min(1e-6)),
              'action_mean': actions.mean(0), 'action_std': actions.std(0, unbiased=False).clamp_min(1e-2),
              'proprio_mean': states.mean(0), 'proprio_std': states.std(0, unbiased=False).clamp_min(1e-2),
              'text_mean': train_text.mean(0), 'instructions': instructions}
     stats['text_scale'] = (train_text - stats['text_mean']).std().clamp_min(1e-6)
-    del latents, actions, states
+    del actions, states
     text_table = {p: (e - stats['text_mean']) / stats['text_scale'] for p, e in instructions.items()}
     pad_action = (torch.tensor(settings['pad_action'], dtype=torch.float32) - stats['action_mean']) / stats['action_std']
     for data in datasets:

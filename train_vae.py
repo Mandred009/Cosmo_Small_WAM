@@ -1,6 +1,8 @@
 """Train the VAE on episode camera frames. Settings: the `vae` section of the config."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import zipfile
 from datetime import datetime
 from pathlib import Path
 
@@ -16,12 +18,21 @@ from utils import get_config, count_params, write_run_info, split_episodes
 
 class FrameDataset(Dataset):
     """Every stride-th camera frame of the given episodes, held in RAM as uint8."""
-    def __init__(self, files, camera, stride=1):
-        frames = []
-        for path in files:
-            with np.load(path, allow_pickle=False) as episode:
-                frames.append(torch.from_numpy(episode[camera][::stride].copy()))
-        self.frames = torch.cat(frames)
+    def __init__(self, files, camera, stride=1, workers=16):
+        # Frame counts from the archive headers, then one preallocated array filled in
+        # parallel (decompression releases the GIL), so memory never holds two copies.
+        def count(path):
+            with zipfile.ZipFile(path) as archive, archive.open(f'{camera}.npy') as handle:
+                shape = np.lib.format._read_array_header(handle, np.lib.format.read_magic(handle))[0]
+            return len(range(0, shape[0], stride)), shape[1:]
+        counts = [count(path) for path in files]
+        offsets = np.cumsum([0] + [n for n, _ in counts])
+        self.frames = torch.empty((offsets[-1], *counts[0][1]), dtype=torch.uint8)
+        def load(i):
+            with np.load(files[i], allow_pickle=False) as episode:
+                self.frames[offsets[i]:offsets[i + 1]] = torch.from_numpy(episode[camera][::stride])
+        with ThreadPoolExecutor(workers) as pool:
+            list(pool.map(load, range(len(files))))
 
     def __len__(self):
         return len(self.frames)
@@ -97,7 +108,9 @@ def main():
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # Split entire episodes so neighboring frames never leak into validation.
-    files = sorted(Path(settings['data_dir']).rglob('episode_*.npz'))
+    # Held-out test tasks (whole folders) are excluded, as in train_wam.py.
+    held_out = set(settings.get('test_tasks') or [])
+    files = sorted(f for f in Path(settings['data_dir']).rglob('episode_*.npz') if f.parent.name not in held_out)
     if len(files) < 2:
         parser.error('Collect at least two episodes for training and validation')
     fraction = settings.get('val_fraction', 0.2)
@@ -117,7 +130,7 @@ def main():
     if stride < 1:
         parser.error('frame_stride must be positive')
     train_data = FrameDataset(train_files, settings['camera'], stride)
-    val_data = FrameDataset(val_files, settings['camera'])
+    val_data = FrameDataset(val_files, settings['camera'], stride)
     train_loader = DataLoader(train_data, batch_size=settings['batch_size'], shuffle=True)
     val_loader = DataLoader(val_data, batch_size=settings['batch_size'])
 

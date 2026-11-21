@@ -15,6 +15,7 @@ vae:
     data_dir: "data/libero_demos"  # every episode_*.npz below this folder
     camera: "agentview_rgb"  # frames key in the episode files
     val_dir: "data/libero_demos/put_the_bowl_on_the_plate"  # validate on this folder's held-out split; null: split data_dir
+    test_tasks: []  # task folders excluded entirely (use wam.train.test_tasks for a clean held-out test)
     val_fraction: 0.2
     frame_stride: 4  # keep every Nth training frame (consecutive frames are nearly identical)
     lr: 1.0e-4
@@ -58,6 +59,7 @@ wam:
     vae_checkpoint: "runs/vae/best.pt"
     init_checkpoint: null  # fine-tune from this WAM checkpoint
     output_dir: "runs/wam"
+    latent_cache: null  # folder for per-episode latents (float16), reused by later runs with the same VAE
     lr: 1.0e-4
     weight_decay: 0.01
     batch_size: 64

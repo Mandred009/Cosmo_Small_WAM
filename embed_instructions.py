@@ -22,8 +22,10 @@ def main():
     args = parser.parse_args()
     from transformers import AutoModel, AutoTokenizer
 
-    prompts = sorted({str(np.load(next(task.glob('episode_*.npz')))['prompt'])
-                      for task in args.data_dir.iterdir() if task.is_dir() and any(task.glob('episode_*.npz'))})
+    def prompt(path):  # reads only the small 'prompt' entry of the archive
+        with np.load(path, allow_pickle=False) as data:
+            return str(data['prompt'])
+    prompts = sorted({prompt(path) for path in args.data_dir.rglob('episode_*.npz')})  # tasks can vary within a folder
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     model = AutoModel.from_pretrained(args.model, dtype=torch.float32).to(args.device).eval()
     embeddings = {}
