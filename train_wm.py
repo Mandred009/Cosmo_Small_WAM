@@ -38,14 +38,21 @@ class WorldModelDataset(Dataset):
                     transitions = min(transitions, remaining + history_len - 1)
                 frames = data[settings['camera']][:transitions + 1]
                 actions = torch.from_numpy(data['actions'][:transitions].copy()).float()
-                if settings['proprio_source'] == 'joint_pos':
-                    arm = data['joint_pos'][:transitions + 1]
-                else:  # eef_pose: position + axis-angle, as in the openpi LIBERO state.
-                    arm = np.concatenate([data['eef_pos'][:transitions + 1],
-                                          quat2axisangle(data['eef_quat'][:transitions + 1])], axis=-1)
-                # Finger joints have opposite signs; their signed mean cancels.
-                gripper = np.abs(data['gripper_qpos'][:transitions + 1]).sum(axis=-1, keepdims=True)
-                proprio = torch.from_numpy(np.concatenate([arm, gripper], axis=-1)).float()
+                if settings['proprio_source'] == 'state':  # recorded state as is (LeRobot: joints + gripper)
+                    proprio = torch.from_numpy(data['state'][:transitions + 1].copy()).float()
+                else:
+                    if settings['proprio_source'] == 'joint_pos':
+                        arm = data['joint_pos'][:transitions + 1]
+                    else:  # eef_pose: position + axis-angle, as in the openpi LIBERO state.
+                        arm = np.concatenate([data['eef_pos'][:transitions + 1],
+                                              quat2axisangle(data['eef_quat'][:transitions + 1])], axis=-1)
+                    # Finger joints have opposite signs; their signed mean cancels.
+                    gripper = np.abs(data['gripper_qpos'][:transitions + 1]).sum(axis=-1, keepdims=True)
+                    proprio = torch.from_numpy(np.concatenate([arm, gripper], axis=-1)).float()
+                if settings.get('relative_actions'):
+                    # Joint targets relative to the current state: deltas transfer across arms
+                    # whose calibrations differ.
+                    actions = actions - proprio[:transitions]
                 ends = data['dones'][:transitions] | data['truncated'][:transitions]
             if len(frames) != transitions + 1 or len(proprio) != len(frames):
                 raise ValueError(f'{path}: need T actions and T+1 observations/states')
@@ -211,7 +218,7 @@ def main():
         parser.error('ema_decay must be in [0, 1); 0 disables EMA')
     if settings['latent_source'] not in ('sample', 'mean'):
         parser.error('latent_source must be sample or mean')
-    if settings['proprio_source'] not in ('joint_pos', 'eef_pose'):
+    if settings['proprio_source'] not in ('joint_pos', 'eef_pose', 'state'):
         parser.error('proprio_source must be joint_pos or eef_pose')
     if settings['sample_steps'] <= 0 or settings['preview_samples'] <= 0 or settings['preview_every'] <= 0:
         parser.error('sample_steps, preview_samples and preview_every must be positive')

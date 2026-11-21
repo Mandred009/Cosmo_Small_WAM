@@ -344,8 +344,10 @@ def main():
             if missing:
                 parser.error(f'No instruction embedding for: {sorted(missing)}')
             data.text_table = table
-    # The simulator evaluations' settle action (no motion, gripper open), normalized.
-    pad_action = (torch.tensor([0, 0, 0, 0, 0, 0, -1.0]) - stats['action_mean']) / stats['action_std']
+    # Start-padding action, normalized: by default the LIBERO settle action (no motion,
+    # gripper open); for relative actions, zeros (hold still).
+    pad_action = (torch.tensor(settings.get('pad_action', [0, 0, 0, 0, 0, 0, -1.0]), dtype=torch.float32)
+                  - stats['action_mean']) / stats['action_std']
     for data in datasets:
         data.pad_action = pad_action
     for episode in [episode for data in datasets for episode in data.episodes]:

@@ -56,7 +56,7 @@ wam:
   model:
     history_size: 4
     no_actions: 7
-    proprio_source: "joint_pos"  # Or "eef_pose" (eef_pos + axis-angle) for data without joints.
+    proprio_source: "joint_pos"  # Or "eef_pose" (eef_pos + axis-angle) for data without joints, or "state" (recorded state, e.g. LeRobot).
     proprio_obs_len: 8  # Seven joint positions + gripper opening width (sum of absolute finger positions).
     time_embedding: "learned"  # "learned" (one row per timestep) or "sinusoidal" (DiT: sin/cos + MLP).
     action_chunk: 8  # WAM: future actions predicted per step (train_wam.py).
@@ -86,3 +86,5 @@ wam:
     init_checkpoint: null  # WAM: fine-tune from this checkpoint (raw weights; EMA from its sampling weights).
     self_forcing_prob: 0.0  # WAM: share of samples whose latest history frame/state is the model's own prediction.
     self_forcing_steps: 4  # WAM: DDIM steps used to generate that frame (no gradient).
+    relative_actions: false  # WAM: train on action minus current state (needs equal action/state dims).
+    pad_action: [0, 0, 0, 0, 0, 0, -1.0]  # WAM: raw action for start-padded windows (LIBERO settle action).
