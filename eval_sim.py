@@ -101,13 +101,10 @@ def main():
     else:
         prompt = str(np.load(checkpoint['train_files'][0])['prompt'])
     trained_prompts = {str(np.load(f)['prompt']) for f in {Path(f).parent / 'episode_00000.npz' for f in checkpoint['train_files']}}
-    if config['model'].get('text_dim'):
-        # Language-conditioned model: the instruction's normalized embedding is the task input.
-        if prompt not in stats['instructions']:
-            parser.error(f'No embedding for "{prompt}"; add it with embed_instructions.py')
-        task_vector = ((stats['instructions'][prompt] - stats['text_mean']) / stats['text_scale']).to(device)
-    elif prompt not in trained_prompts:
-        parser.error('This model is conditioned on a task ID and only knows its training task')
+    if prompt not in stats['instructions']:
+        parser.error(f'No embedding for "{prompt}"; add it with embed_instructions.py')
+    # The task input: the instruction's embedding, normalized as in training.
+    task_vector = ((stats['instructions'][prompt] - stats['text_mean']) / stats['text_scale']).to(device)
     suite_name, suite, task_index = find_task(prompt)
     task = suite.get_task(task_index)
     # LIBERO's own loader uses torch.load's old default; these files ship with the LIBERO checkout.
@@ -154,8 +151,7 @@ def main():
             past = torch.from_numpy(np.stack([np.stack(actions[i][-(K - 1):]) for i in active])).to(device)
             state = torch.from_numpy(np.stack([states[i] for i in active])).to(device)
             n = len(active)
-            labels = (task_vector.expand(n, -1) if config['model'].get('text_dim')
-                      else torch.full((n,), settings['label_id'], dtype=torch.long, device=device))
+            labels = task_vector.expand(n, -1)
             _, chunk_actions, _ = wam_sample(
                 model, (n,) + tuple(history.shape[2:]), (n, chunk, len(a_mean)), len(o_mean), alpha_bars,
                 settings['sample_steps'], args.mode, labels, history, (past - a_mean) / a_std,

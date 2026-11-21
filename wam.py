@@ -1,15 +1,16 @@
-# World-action model (WAM): copied from wm_model.py; jointly predicts the next frame, next
-# proprioceptive state and a chunk of future actions.
+# World-action model (WAM): a latent diffusion transformer that jointly predicts the next
+# frames, the next robot states and a chunk of future actions.
+
+import inspect
+import math
 
 import torch
 import torch.nn as nn
-import math
 
-""" Module to encode the past n frames """
 class HistoryEncoder(nn.Module):
+    """Compresses K history latents [B,K,C,H,W] into one C-channel map with 1x1 convolutions."""
     def __init__(self, history_len:int, in_channels_z:int):
         super().__init__()
-
         self.hist_encoder = nn.Sequential(
             nn.Conv2d(history_len*in_channels_z, max(1, history_len // 2)*in_channels_z, kernel_size=1),
             nn.ReLU(),
@@ -52,7 +53,6 @@ class PatchEmbedding(nn.Module):
 class PositionEncoding(nn.Module):
     def __init__(self, d_model:int, seq_len:int):
         super().__init__()
-        self.pos = torch.zeros(seq_len,d_model)
         # 1. Create a matrix of zeros with shape (max_len, d_model)
         pe = torch.zeros(seq_len, d_model)
         
@@ -80,98 +80,64 @@ class PositionEncoding(nn.Module):
         return x + self.pe[:, :x.size(1)]
 
 class WAMDiT(nn.Module):
-    """World-action model: one DiT that jointly denoises the next frame latent, the next
-    proprioceptive state and a chunk of future actions.
+    """World-action model: one DiT that jointly denoises the next F frame latents, the next F
+    robot states and a chunk of future actions, conditioned on K history frames, past
+    actions, the current state and the task instruction.
 
-    Observations (frame + next state) and actions have separate diffusion timesteps, so
-    the same network acts as a world model (actions clean, t_act=0), a policy
-    (observations fully noised) or a joint frame+action generator (shared timestep).
-    Tokens: 64 frame patches + `action_chunk` action tokens + 1 proprio token.
+    Observations (frames + states) and actions have separate diffusion timesteps, so the
+    same network acts as a world model (actions clean, t_act=0), a policy (observations
+    fully noised) or a joint generator (shared timestep). Tokens: 64 frame patches (the F
+    noisy frames and the encoded history stacked as channels), A action tokens, F state tokens.
     """
     def __init__(self, d_model:int, heads:int, seq_len:int, dropout:float, no_dit_blocks:int, in_channels_z:int,
-                 patch_size:int, num_timesteps:int, num_labels:int, no_actions:int, obs_len:int, history_len:int,
-                 time_embedding:str='sinusoidal', history_noise:bool=False, action_chunk:int=8, text_dim:int=0,
-                 history_encoder:str='conv', frame_chunk:int=1):
+                 patch_size:int, no_actions:int, obs_len:int, history_len:int, text_dim:int,
+                 action_chunk:int=8, frame_chunk:int=1, history_noise:bool=True):
         super().__init__()
         self.pe = PositionEncoding(d_model, seq_len)
-        if time_embedding == 'learned':
-            self.time_embedding = nn.Embedding(num_timesteps, d_model)
-            self.action_time_embedding = nn.Embedding(num_timesteps, d_model)
-        elif time_embedding == 'sinusoidal':
-            self.time_embedding = SinusoidalTimeEmbedding(d_model)
-            self.action_time_embedding = SinusoidalTimeEmbedding(d_model)
-        else:
-            raise ValueError(f'Unknown time_embedding: {time_embedding}')
-        # Task conditioning: an ID lookup, or (text_dim > 0) a projection of a frozen
-        # language-model embedding of the instruction, so unseen tasks can be described.
-        if text_dim > 0:
-            self.text_projection = nn.Sequential(nn.Linear(text_dim, d_model), nn.SiLU(), nn.Linear(d_model, d_model))
-        else:
-            self.label_embedding = nn.Embedding(num_labels, d_model)
-        # History: 'conv' compresses all K frames to one C-channel map with 1x1 convs;
-        # 'stack' feeds all K frames' channels straight into the patch embedding.
-        self.stack_history = history_encoder == 'stack'
-        history_channels = history_len*in_channels_z if self.stack_history else in_channels_z
-        # frame_chunk F > 1: the next F frames are generated jointly, stacked as channels
-        # (same 64 tokens), with one next-state token per frame.
-        self.frame_chunk = frame_chunk
-        self.patch_embedding = PatchEmbedding(frame_chunk*in_channels_z + history_channels, d_model, patch_size)
-
-        # Noisy action chunk and noisy next state enter as extra tokens.
-        self.action_chunk = action_chunk
+        self.time_embedding = SinusoidalTimeEmbedding(d_model)         # observation timestep
+        self.action_time_embedding = SinusoidalTimeEmbedding(d_model)  # action timestep
+        # Task: projection of a frozen language-model embedding of the instruction.
+        self.text_projection = nn.Sequential(nn.Linear(text_dim, d_model), nn.SiLU(), nn.Linear(d_model, d_model))
+        self.frame_chunk, self.action_chunk = frame_chunk, action_chunk
+        self.history_encoder = HistoryEncoder(history_len, in_channels_z)  # K frames -> one C-channel map
+        self.patch_embedding = PatchEmbedding((frame_chunk + 1) * in_channels_z, d_model, patch_size)
         self.action_in = nn.Linear(no_actions, d_model)
         self.action_pos = nn.Parameter(torch.randn(1, action_chunk, d_model) * 0.02)
         self.proprio_in = nn.Linear(obs_len, d_model)
         self.proprio_pos = nn.Parameter(torch.randn(1, frame_chunk, d_model) * 0.02)
 
-        self.Dit_backbone = nn.ModuleList([
-            DiT_Block(d_model, heads, seq_len, dropout)
-            for _ in range(no_dit_blocks)
-        ])
-
+        self.Dit_backbone = nn.ModuleList([DiT_Block(d_model, heads, seq_len, dropout) for _ in range(no_dit_blocks)])
         self.layer_norm = nn.LayerNorm(d_model)
-        self.out_layer = nn.Linear(
-            d_model, patch_size * patch_size * frame_chunk * in_channels_z
-        )
+        self.out_layer = nn.Linear(d_model, patch_size * patch_size * frame_chunk * in_channels_z)
         self.action_out = nn.Linear(d_model, no_actions)
         self.proprio_out = nn.Linear(d_model, obs_len)
 
-        # Past actions (the history_len - 1 actions between history frames) condition the blocks.
+        # The K-1 past actions (between history frames) and the current state condition the blocks.
         self.past_action_encoder = nn.Sequential(
-            nn.Linear(max(1, history_len - 1)*no_actions, d_model),
-            nn.SiLU(),
-            nn.Linear(d_model,d_model)
-        )
-        # Network to encode the current proprioception to Dit space
-        self.proprio_encoder = nn.Sequential(
-            nn.Linear(obs_len, d_model),
-            nn.SiLU(),
-            nn.Linear(d_model,d_model)
-        )
-
-        if not self.stack_history:
-            self.history_encoder = HistoryEncoder(history_len,in_channels_z)
-        # Noise level added to the history (noise augmentation), embedded like a timestep.
+            nn.Linear(max(1, history_len - 1) * no_actions, d_model), nn.SiLU(), nn.Linear(d_model, d_model))
+        self.proprio_encoder = nn.Sequential(nn.Linear(obs_len, d_model), nn.SiLU(), nn.Linear(d_model, d_model))
+        # Noise level added to the history in training (augmentation), embedded like a timestep.
         self.history_noise_embedding = SinusoidalTimeEmbedding(d_model) if history_noise else None
 
+    @classmethod
+    def from_config(cls, config):
+        """Build from a config/checkpoint dict, ignoring keys of removed options."""
+        names = inspect.signature(cls.__init__).parameters
+        return cls(**{key: value for key, value in config.items() if key in names})
+
     def forward(self, z, a, o_next, t_obs, t_act, l, h, a_past, o, hn=None):
-        """l: task IDs [B], or instruction embeddings [B,text_dim] when text_dim > 0.
-        z: noisy next frame [B,C,H,W]; a: noisy action chunk [B,chunk,A]; o_next: noisy
-        next state [B,obs]; h: history latents [B,K,C,H,W]; a_past: [B,K-1,A]; o: current state.
-        Returns predictions for (frame, actions, next state) in the same shapes."""
+        """z: noisy frames [B,F*C,H,W]; a: noisy actions [B,A,act]; o_next: noisy states [B,F,obs];
+        l: instruction embeddings [B,text_dim]; h: history [B,K,C,H,W]; a_past: [B,K-1,act];
+        o: current state [B,obs]; hn: history noise level [B]. Returns (frames, actions, states)."""
         B, C, H, W = z.shape
         p = self.patch_embedding.proj.kernel_size[0]
-        assert H % p == 0 and W % p == 0, 'Latent dimensions must be divisible by patch size'
-        hist = h.flatten(1, 2) if self.stack_history else self.history_encoder(h)  # [B,K,C,H,W] -> [B,K*C,H,W]
-        frame_tokens = self.pe(self.patch_embedding(torch.cat([z,hist], dim=1)))
+        frame_tokens = self.pe(self.patch_embedding(torch.cat([z, self.history_encoder(h)], dim=1)))
         action_tokens = self.action_in(a) + self.action_pos
-        states = o_next if o_next.dim() == 3 else o_next[:, None]  # [B, F, obs]
-        proprio_tokens = self.proprio_in(states) + self.proprio_pos
+        state_tokens = self.proprio_in(o_next) + self.proprio_pos
         n_frame = frame_tokens.shape[1]
-        x = torch.cat([frame_tokens, action_tokens, proprio_tokens], dim=1)
+        x = torch.cat([frame_tokens, action_tokens, state_tokens], dim=1)
 
-        task = self.text_projection(l) if hasattr(self, 'text_projection') else self.label_embedding(l)
-        cond = (self.time_embedding(t_obs) + self.action_time_embedding(t_act) + task
+        cond = (self.time_embedding(t_obs) + self.action_time_embedding(t_act) + self.text_projection(l)
                 + self.past_action_encoder(a_past.flatten(1)) + self.proprio_encoder(o))
         if self.history_noise_embedding is not None:
             level = hn if hn is not None else torch.zeros(B, device=z.device)
@@ -182,14 +148,11 @@ class WAMDiT(nn.Module):
 
         x = self.layer_norm(x)
         out = self.out_layer(x[:, :n_frame])
-        # Restore patch tokens to the original latent grid: [B, C, H, W].
-        out = out.reshape(B, H // p, W // p, p, p, C)
-        out = out.permute(0, 5, 1, 3, 2, 4).contiguous()
-        out = out.reshape(B, C, H, W)
-
+        # Patch tokens back to the latent grid [B, F*C, H, W].
+        out = out.reshape(B, H // p, W // p, p, p, C).permute(0, 5, 1, 3, 2, 4).reshape(B, C, H, W)
         actions = self.action_out(x[:, n_frame:n_frame + self.action_chunk])
-        proprio = self.proprio_out(x[:, -self.frame_chunk:]).reshape(o_next.shape)
-        return out, actions, proprio
+        states = self.proprio_out(x[:, -self.frame_chunk:])
+        return out, actions, states
 
 
 def v_to_x0_eps(x_t, v, alpha_bar):
@@ -206,8 +169,8 @@ def wam_sample(model, frame_shape, action_shape, proprio_dim, alpha_bars, steps,
     mode 'world':  actions given (clean, t_act=0); generate next frame + next state.
     mode 'policy': observations held at maximum noise; generate the action chunk.
     mode 'joint':  generate frame, next state and actions together.
-    frame_shape is one frame [B,C,H,W]; with frame_chunk F the frame output is [B,F*C,H,W]
-    and the next state [B,F,obs]. Returns (frame, actions, next_state); unused outputs are None.
+    frame_shape is one frame [B,C,H,W]; outputs are frames [B,F*C,H,W], actions [B,A,act] and
+    states [B,F,obs] (F = model.frame_chunk). Unused outputs are None.
     """
     device = alpha_bars.device
     B, T = frame_shape[0], len(alpha_bars)
@@ -215,7 +178,7 @@ def wam_sample(model, frame_shape, action_shape, proprio_dim, alpha_bars, steps,
     randn = lambda shape: torch.randn(shape, device=device, generator=generator)
     F = model.frame_chunk
     z = randn((B, F * frame_shape[1], *frame_shape[2:]))
-    o_next = randn((B, F, proprio_dim) if F > 1 else (B, proprio_dim))
+    o_next = randn((B, F, proprio_dim))
     a = actions.clone() if mode == 'world' else randn(action_shape)
     obs_fixed_t = torch.full((B,), T - 1, device=device, dtype=torch.long)
     clean_t = torch.zeros(B, device=device, dtype=torch.long)

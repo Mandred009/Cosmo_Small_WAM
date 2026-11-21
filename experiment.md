@@ -47,23 +47,24 @@ only full runs belong in an experiment's run folder.
 - TensorBoard scalars and images:
   - VAE: loss, MSE and KL for train/val; learning rate; reconstructions of four fixed
     train frames and four validation frames (original left, reconstruction right).
-  - World model: noise-prediction MSE for train/val; every `preview_every` epochs, DDIM
-    samples for fixed train and validation windows (rows: four decoded history frames,
-    decoded target, prediction). `preview_pixel_mse` compares prediction to target;
-    `preview_pixel_mse_copy_last` is the no-motion baseline (repeat the last history
-    frame). A useful world model must get below that baseline.
-  - With `ema_decay > 0`, validation, previews and `model_state_dict` use the EMA
-    weights; `noise_mse/val_raw` is the raw weights' validation loss.
+  - WAM: v-prediction losses (total, frame, action, state) for train/val/test; every
+    `preview_every` epochs, sampled metrics on fixed val/test windows (`eval_val/*`,
+    `eval_test/*`): action MSE per mode vs repeat-last, next-state MSE vs keep-current,
+    latent MSE vs copy-last, and a preview image (last frame | target | prediction).
+    `best.pt` is the epoch with the lowest sampled val policy action MSE. Evaluation and
+    checkpoints use the EMA weights.
 
-Closed-loop rollouts are evaluated separately, after training:
+Evaluate after training (all write into `runs/expNNN_<short_name>/wam/`):
 
 ```bash
-.venv/bin/python eval_rollout.py runs/expNNN_<short_name>   # writes wm/rollout/
+.venv/bin/python eval_wam.py runs/expNNN_<short_name>        # offline: rollouts + action error
+.venv/bin/python eval_sim.py runs/expNNN_<short_name> --task <task folder>   # LIBERO closed loop
+.venv/bin/python eval_dream.py runs/expNNN_<short_name> --task <task folder> --replan 8   # dream vs simulator
+.venv/bin/python benchmark_sim.py runs/expNNN_<short_name>   # full LIBERO benchmark
 ```
 
-It rolls the world model forward 50 steps from real history on the validation episodes,
-using the recorded actions, and reports pixel MSE against real frames per step, next to
-copy-last and the VAE floor. Report its step 1/5/10/20/50 table in the experiment README.
+Report the relevant tables (rollout error at steps 1/5/10/20/50, dream error and validity,
+success rates) in the experiment README.
 
 View one experiment, or compare several, with:
 
@@ -101,6 +102,14 @@ Final and best metrics, with the epoch. Note what the preview images show.
 
 ## Conclusion and next steps
 ```
+
+## Code versions
+
+After exp025 the code was slimmed down to the current recipe (`config.yaml`). Options and
+scripts used only by earlier experiments were removed: the pre-WAM world model, the DiT
+baseline, random play, self-forcing, stacked history, task-ID conditioning, and others.
+Experiments exp001-exp025 run with the code at the git tag `pre-cleanup`; their configs in
+`experiments/` refer to that version.
 
 ## Index
 

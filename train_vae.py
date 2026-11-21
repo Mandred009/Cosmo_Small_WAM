@@ -1,17 +1,33 @@
-"""Train the VAE on collected play frames. Settings live in config.yaml."""
+"""Train the VAE on episode camera frames. Settings: the `vae` section of the config."""
 
 import argparse
 from datetime import datetime
 from pathlib import Path
 
+import numpy as np
 from PIL import Image
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Dataset
 from torch.utils.tensorboard import SummaryWriter
 
-from load_data import PlayDataset
 from vae_model import build_vae
 from utils import get_config, count_params, write_run_info, split_episodes
+
+
+class FrameDataset(Dataset):
+    """Every stride-th camera frame of the given episodes, held in RAM as uint8."""
+    def __init__(self, files, camera, stride=1):
+        frames = []
+        for path in files:
+            with np.load(path, allow_pickle=False) as episode:
+                frames.append(torch.from_numpy(episode[camera][::stride].copy()))
+        self.frames = torch.cat(frames)
+
+    def __len__(self):
+        return len(self.frames)
+
+    def __getitem__(self, index):
+        return self.frames[index].permute(2, 0, 1).float() / 255  # HWC uint8 -> CHW float in [0, 1]
 
 
 def run_epoch(model, loader, device, beta, optimizer=None, max_batches=None):
@@ -100,8 +116,8 @@ def main():
     stride = settings.get('frame_stride', 1)
     if stride < 1:
         parser.error('frame_stride must be positive')
-    train_data = PlayDataset(camera=settings['camera'], files=train_files, stride=stride)
-    val_data = PlayDataset(camera=settings['camera'], files=val_files)
+    train_data = FrameDataset(train_files, settings['camera'], stride)
+    val_data = FrameDataset(val_files, settings['camera'])
     train_loader = DataLoader(train_data, batch_size=settings['batch_size'], shuffle=True)
     val_loader = DataLoader(val_data, batch_size=settings['batch_size'])
 
@@ -110,8 +126,6 @@ def main():
     if tuple(train_data.frames.shape[1:]) != expected_shape or tuple(val_data.frames.shape[1:]) != expected_shape:
         parser.error('Collected image size must match model.image_size in config.yaml')
     model = build_vae(model_config).to(device)
-    if settings['optimizer'] != 'AdamW':
-        parser.error('This training script supports AdamW')
     optimizer = torch.optim.AdamW(model.parameters(), lr=settings['lr'])
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, mode='min', factor=0.5, patience=3)

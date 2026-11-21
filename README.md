@@ -1,345 +1,129 @@
 # Cosmo
 
-A small PyTorch world-model project for learning the components from scratch:
-a spatial VAE, an image diffusion transformer (DiT), and an action-conditioned
-next-frame predictor. LIBERO supplies the simulation environment for collecting
-random-play trajectories and testing the training pipeline.
+A small world-action model (WAM) for robot manipulation, built from scratch in PyTorch.
+One latent diffusion transformer (~52M parameters) on top of a convolutional VAE (~41M)
+jointly predicts the next camera frames, the next robot states and a chunk of future
+actions. The same network works as:
 
-The project currently supports data collection and model training. Reverse
-diffusion sampling, multi-step rollout evaluation, and action generation are
-not implemented yet. The world model predicts the next frame conditioned on
-proposed actions; it does not choose actions itself.
+- a **world model**: given actions, it imagines future frames and robot states;
+- a **policy**: given observations and an instruction, it outputs actions;
+- or both together.
+
+Results on LIBERO (details in `experiment.md` and `experiments/`):
+
+| | Result |
+| --- | --- |
+| Policy, LIBERO simulator, 36 training tasks × 50 episodes | **81.4% success** (spatial 84%, goal 89%, long-horizon 58%, object 94%) |
+| World model, imagined 100-step rollouts vs the simulator | mean pixel error 0.002-0.006, about half that of the first working version; beats copying the last frame |
+| Held-out tasks (unseen instructions) | 0%: skills transfer, new instructions do not |
 
 ## Setup
 
-Use Python 3.11 and run the commands from this repository's root:
+Python 3.11, from the repository root:
 
 ```bash
-conda create -n cosmo python=3.11 pip -y
-conda activate cosmo
-python -m pip install -r requirements.txt
+uv venv --python 3.11 .venv
+uv pip install --python .venv/bin/python -r requirements.txt
 ```
 
-If `cosmo` already exists, activate it and install the requirements. For a CUDA
-setup requiring a specific PyTorch build, install that build first; the
-requirements accept an existing compatible installation. LIBERO's simulation
-dependencies require NumPy 1.x, which is constrained in `requirements.txt`.
-
-For simulation, also install LIBERO from a source checkout containing its assets:
+For the LIBERO simulator (evaluation only), clone LIBERO and put the checkout on the venv's
+path. Its top-level `libero/` folder has no `__init__.py`, so an editable install is not importable:
 
 ```bash
-# Existing checkout on this machine:
-python -m pip install -e ~/openpi/third_party/libero
-
-# Alternatively, clone and install it at a location you choose:
 git clone https://github.com/Lifelong-Robot-Learning/LIBERO.git /path/to/LIBERO
-python -m pip install -e /path/to/LIBERO
-```
-
-Use `--libero-root /path/to/LIBERO` with `play_libero.py` for a custom checkout.
-`eval_sim.py` imports LIBERO directly. LIBERO's top-level `libero/` folder has no
-`__init__.py`, so an editable install is not importable; put the checkout on the venv's
-path instead:
-
-```bash
 echo /path/to/LIBERO > .venv/lib/python3.11/site-packages/libero_checkout.pth
 ```
-No policy server or downloaded demonstrations are needed to collect random play.
 
-## Project files
+Headless rendering uses EGL (`MUJOCO_GL=egl`, set by the scripts).
+
+## Files
 
 | File | Purpose |
 | --- | --- |
-| `config.yaml` | VAE, DiT, diffusion, and world-model settings |
-| `play_libero.py` | View simulation, collect random play, or replay demos |
-| `convert_libero.py` | Convert LIBERO demos to episode files |
-| `diffusion.py` | DDIM sampling used for world-model previews |
-| `eval_rollout.py` | Closed-loop (autoregressive) rollout evaluation of a trained world model |
-| `wam.py`, `train_wam.py` | World-action model: joint diffusion of next frame, next state and an action chunk |
-| `eval_wam.py` | WAM evaluation: closed-loop rollout with predicted state, and policy action error |
-| `eval_sim.py` | Closed-loop WAM policy evaluation in the LIBERO simulator (success rate) |
-| `collect_play.py` | Goal-directed random play in LIBERO scenes (world-model training data) |
-| `eval_dream.py` | Synthetic-data quality: WAM dreams whole episodes, replayed in the simulator for fidelity and validity |
-| `benchmark_sim.py` | Full LIBERO benchmark over a run's tasks, one process per suite, per-suite summary |
-| `embed_instructions.py` | Frozen language-model embeddings of task instructions (language conditioning) |
-| `experiment.md`, `experiments/` | Experiment guideline, per-experiment configs and notes |
-| `load_data.py` | Load episode images as tensors for VAE training |
-| `vae_model.py`, `train_vae.py` | Spatial VAE and reconstruction/KL training |
-| `dit_model.py`, `train_dit.py` | Single-frame latent diffusion baseline |
-| `wm_model.py`, `train_wm.py` | History/action-conditioned next-frame diffusion |
-| `utils.py` | YAML configuration loader |
-| `requirements.txt` | Python dependencies for training and simulation |
+| `config.yaml` | Configuration template: the current recipe for VAE and WAM |
+| `vae_model.py`, `train_vae.py` | Convolutional VAE (256×256 image → 64×16×16 latent) and its training |
+| `wam.py` | World-action model (`WAMDiT`) and its DDIM sampler (`wam_sample`) |
+| `train_wam.py` | WAM training: dataset, losses, per-epoch sampled metrics, checkpoints |
+| `convert_libero.py` | LIBERO demos (`physical-intelligence/libero` on the Hugging Face Hub) → episode files |
+| `download_wrist_data.py`, `convert_lerobot.py` | SO-100/101 wrist-camera data from LeRobot's community collection → episode files |
+| `embed_instructions.py` | Instruction embeddings (frozen Qwen2.5-0.5B-Instruct) for language conditioning |
+| `eval_wam.py` | Offline evaluation: world-model rollouts and policy action error on validation episodes |
+| `eval_sim.py`, `benchmark_sim.py` | LIBERO simulator: closed-loop success for one task, or the full benchmark |
+| `eval_dream.py` | Synthetic-data quality: the WAM dreams whole episodes, replayed in the simulator |
+| `utils.py` | Config loading, episode splits, quaternion helpers, run metadata |
+| `experiment.md`, `experiments/` | Experiment guideline, index and per-experiment configs/results |
 
-With the default configuration, the VAE maps `[B, 3, 256, 256]` images to
-`[B, 64, 16, 16]` latents. DiT uses 2x2 latent patches, giving 64 tokens per
-frame. The world model compresses four history latents, concatenates that
-context with the noisy target, and conditions its blocks on timestep, task,
-actions, and current robot state.
+## Model
 
-## Workflow
+- **VAE**: images → 64-channel 16×16 latents. The WAM works on the latent means.
+- **WAM**: a DiT with adaLN-Zero conditioning. Tokens: 64 frame patches (the F noisy future
+  frames and the encoded history stacked as channels), A action tokens and F state tokens.
+  Conditioning: two diffusion timesteps (observations, actions), the instruction embedding,
+  the K-1 past actions, the current state and the history-noise level.
+- **Training**: v-prediction with a linear schedule. Observation and action timesteps are
+  drawn independently, with a quarter of samples in world-model mode (clean actions) and a
+  quarter in policy mode (fully noised observations). History is augmented with frame dropout
+  and Gaussian noise. Episodes get start-padded windows. Sampling uses EMA weights.
+- **Defaults** (`config.yaml`): history K=8, frame chunk F=8, action chunk A=8, d_model 512, 10 blocks.
 
-```bash
-conda activate cosmo
-python play_libero.py --headless --num-demos 10 --steps 200 --out data/random_play
-python load_data.py --batch-size 4
-python train_vae.py --output-dir runs/vae_spatial
-python train_wm.py
-```
-
-Use `python train_dit.py` for the single-frame diffusion baseline; its weights
-are not a prerequisite for world-model training. Both diffusion trainers use
-the spatial VAE checkpoint selected by `dit.train.vae_checkpoint` (overridable
-under `wam.train`). See the sections below for short test runs and file formats.
-
-## LIBERO viewer
-
-Run from this directory with the environment already prepared:
+## LIBERO workflow
 
 ```bash
-conda activate cosmo
-python play_libero.py
+.venv/bin/python convert_libero.py --list-tasks
+seq 0 39 | xargs -P 10 -I{} .venv/bin/python convert_libero.py --task {}   # all 40 tasks -> data/libero_demos
+HF_HUB_OFFLINE=1 .venv/bin/python embed_instructions.py data/libero_demos
+.venv/bin/python train_vae.py --config config.yaml     # ~3.5 h on an RTX 3090
+.venv/bin/python train_wam.py --config config.yaml     # ~12 h
+.venv/bin/python eval_wam.py runs/<run>                 # offline rollouts and action error
+.venv/bin/python eval_sim.py runs/<run> --task put_the_bowl_on_the_plate
+.venv/bin/python benchmark_sim.py runs/<run>            # 36 tasks × 50 episodes, ~3 h
+.venv/bin/python eval_dream.py runs/<run> --task put_the_bowl_on_the_plate --replan 8
 ```
 
-The window shows workspace and wrist cameras side by side. Press **Q** or
-**Escape** to exit. The default controller makes exploratory motions; it is
-not a trained policy and is not expected to solve the task.
+`eval_*` and `benchmark_sim.py` expect the WAM checkpoint at `<run>/wam/best.pt`; set
+`wam.train.output_dir` to `<run>/wam`. Quick checks: `--epochs 1 --max-batches 5` on either trainer.
 
-Choose a task or record a headless preview:
+## SO-100/101 wrist-camera workflow
 
 ```bash
-python play_libero.py --suite libero_goal --task 2
-python play_libero.py --headless --steps 100 --video videos/libero.mp4
+huggingface-cli login                                  # downloads need a (free) Hugging Face token
+.venv/bin/python download_wrist_data.py                # 236 datasets, ~12.8k episodes -> data/raw/community_v3
+.venv/bin/python convert_lerobot.py data/raw/community_v3 --list data/raw/community_v3/wrist_datasets.json
+HF_HUB_OFFLINE=1 .venv/bin/python embed_instructions.py data/so101_wrist
 ```
 
-Replay an existing LIBERO demonstration by restoring its simulator states:
+Then copy `config.yaml` and set, in both sections, `data_dir: data/so101_wrist` and
+`camera: wrist_rgb`. In `wam`, set `proprio_source: state`, `relative_actions: true`,
+`pad_action: [0, 0, 0, 0, 0, 0]`, `no_actions: 6` and `obs_len: 6`, and choose
+`test_tasks`/`val_dir` from the converted folders. To fine-tune on your own LeRobot
+recordings, convert them with `convert_lerobot.py <dataset> --camera observation.images.<wrist>`,
+embed their instructions, and train with `init_checkpoint` set to the pretrained WAM.
+
+## Episode format
+
+Each episode is an `episode_*.npz` with T transitions:
+
+| Key | Shape | Content |
+| --- | --- | --- |
+| camera (`agentview_rgb` / `wrist_rgb`) | (T+1, 256, 256, 3) uint8 | upright RGB frames |
+| `actions` | (T, A) | action from frame t to t+1 |
+| `eef_pos`, `eef_quat`, `gripper_qpos` (LIBERO) or `state` (LeRobot) | (T+1, ·) | robot state per frame |
+| `dones`, `truncated` | (T,) | episode boundaries |
+| `prompt` | str | task instruction |
+
+## Limitations
+
+- No zero-shot transfer to unseen instructions (one pooled instruction embedding, 36 training tasks).
+- Imagined frames drift over long horizons (error grows steadily over ~50+ steps). Short
+  imagined clips from real frames are reliable.
+- The LIBERO demos have no-op actions removed; start padding is needed for stationary starts.
+
+## Reproducing earlier experiments
+
+The code was slimmed down to the current recipe. Experiments exp001-exp025 used options and
+scripts that were removed since (the pre-WAM world model, DiT baseline, random play,
+self-forcing, ...). Their code is at the git tag `pre-cleanup`:
 
 ```bash
-python play_libero.py --suite libero_spatial --task 0 \
-    --demo /path/to/matching_task_demo.hdf5 --episode 0
+git checkout pre-cleanup
 ```
-
-The demonstration must match the selected task. No dataset download or policy
-server is required for exploratory motion. Demonstration replay requires an
-original LIBERO HDF5 file containing `data/demo_N/states`.
-
-The script uses the LIBERO source at `~/openpi/third_party/libero`. Override
-with `--libero-root /path/to/LIBERO` if needed. Its path configuration is kept
-in the project's `.libero/` directory. Headless rendering defaults to EGL;
-set `MUJOCO_GL=osmesa` if your machine requires software rendering and has OSMesa
-installed. Desktop viewing defaults to GLFW.
-
-## Collect random-play episodes for VAE testing
-
-```bash
-conda activate cosmo
-python play_libero.py --headless --num-demos 10 --steps 200 --size 256 --out data/random_play
-```
-
-This saves 10 episodes for the selected task, including unsuccessful episodes.
-Each episode resets the simulator and uses seed `--seed + episode_index`.
-Omit `--headless` to watch collection. Pressing Q saves the current partial
-episode and stops collection. Existing episode files are never overwritten;
-use a new `--seed` on subsequent runs to collect different trajectories.
-
-Files are compressed NumPy archives under
-`data/random_play/<suite>/<task>/episode_00000.npz`. For T transitions:
-
-| Key | Shape / meaning |
-| --- | --- |
-| `agentview_rgb`, `eye_in_hand_rgb` | `(T+1, H, W, 3)`, upright RGB uint8 |
-| `actions` | `(T, 7)`, controller inputs |
-| `joint_pos`, `gripper_qpos`, `eef_pos`, `eef_quat` | Proprioception at all T+1 observations |
-| `states` | Flattened simulator state at all T+1 observations |
-| `rewards`, `dones`, `truncated`, `successes` | Per-transition signals; collection cutoff is marked as truncated |
-| `timestamps` | `(T+1,)`, simulation seconds at 20 Hz |
-| `seed`, `control_hz`, `suite`, `task`, `prompt`, `source`, `schema_version` | Episode metadata |
-
-`actions[t]` maps observation `t` to observation `t+1`. Collection always runs
-at 20 Hz; `--fps` only controls viewer pacing and video playback. With the
-default 256px resolution, 200 steps store about 75 MiB of uncompressed RGB
-per episode before compression; only one episode is buffered in memory.
-
-Load frames for the VAE without needing a policy or demonstration download:
-
-```python
-from pathlib import Path
-import numpy as np
-import torch
-
-path = next(Path('data/random_play').rglob('episode_*.npz'))
-with np.load(path, allow_pickle=False) as episode:
-    # A small minibatch, RGB in [0, 1], channels first.
-    frames = episode['agentview_rgb'][:4].copy()
-images = torch.from_numpy(frames).permute(0, 3, 1, 2).float() / 255.0
-```
-
-Hold out whole episodes for validation. Random motion is intended for testing
-the data/training pipeline and does not guarantee diverse object interactions.
-
-## Convert LIBERO demonstrations
-
-`convert_libero.py` reads the openpi LeRobot dataset `physical-intelligence/libero`
-(1693 demos, 40 tasks, 256px) from the Hugging Face cache, or from `--src`, and writes
-one task's episodes in the format above. It requires `pyarrow`.
-
-```bash
-python convert_libero.py --list-tasks
-python convert_libero.py --task 10        # "put the bowl on the plate", 49 episodes
-```
-
-Training on the converted demos is set up as experiment exp001; see `experiment.md`.
-
-Differences from random play:
-
-- No `joint_pos` or `states`: the dataset stores end-effector pose. Set `wam.model.proprio_source: eef_pose` in the experiment config; the state is then eef position, axis-angle
-  and gripper width (7 values). `eef_quat` is reconstructed from the stored axis-angle.
-- Frames are mirrored horizontally to undo the dataset's 180-degree rotation, matching
-  `play_libero.py`. Pass `--keep-orientation` to keep the dataset's orientation.
-- The dataset records at 10 Hz with no-op actions removed; random play uses 20 Hz.
-  Actions are the same OSC_POSE controller inputs.
-- N recorded rows give N observations and N-1 actions; the last transition is marked
-  `truncated` and no episode is marked `done`.
-
-## Load frames for VAE training
-
-```bash
-python load_data.py --batch-size 4
-```
-
-`load_data.py` reads all selected camera frames into RAM as uint8, then converts
-each requested image to a channels-first float tensor in `[0, 1]`. It keeps
-the recorded image resolution. This simple loader is intended for small local
-tests. Use `--camera eye_in_hand_rgb` to load the wrist camera instead.
-
-Use it in a training script:
-
-```python
-from torch.utils.data import DataLoader
-from load_data import PlayDataset
-
-dataset = PlayDataset('data/random_play')
-loader = DataLoader(dataset, batch_size=4, shuffle=True)
-
-for images in loader:
-    images = images.to(device)
-    mean, log_var, reconstructed = vae_model(images)
-    # Compute reconstruction + KL loss, then backpropagate.
-```
-
-For validation, place held-out episodes in a separate directory and create
-another dataset for that directory; do not randomly split frames from the same
-episode between training and validation.
-
-## Train the VAE
-
-```bash
-conda activate cosmo
-python train_vae.py
-```
-
-The training script reads `config.yaml`, automatically selects CUDA when
-available, and splits whole episodes into training and validation sets. The
-default loss is pixel-mean MSE plus `0.001 * KL`, where KL is summed over latent
-dimensions and averaged over the batch. Validation reconstructs from the latent
-mean for repeatable comparisons; training samples the latent distribution.
-`ReduceLROnPlateau` adjusts the learning rate using the validation loss.
-
-Results are saved in `runs/vae/`:
-
-- `last.pt`: latest checkpoint, including model, optimizer, scheduler, and data split.
-- `best.pt`: checkpoint with the lowest validation loss in this run.
-- `reconstructions.png`: latest validation originals (left) and reconstructions (right).
-- `tensorboard/<timestamp>/`: a separate TensorBoard log for each training run.
-
-View training/validation loss, MSE, KL, learning rate, and reconstruction images:
-
-```bash
-conda activate cosmo
-tensorboard --logdir runs/vae/tensorboard
-```
-
-Open `http://localhost:6006`. Metrics and images are logged after each epoch.
-For a different `--output-dir`, point TensorBoard to its `tensorboard` subfolder.
-
-Use a separate `--output-dir` for a new experiment to keep prior results.
-For a quick pipeline check, limit both training and validation to two batches:
-
-```bash
-python train_vae.py --epochs 1 --max-batches 2 --device cpu --output-dir runs/vae_test
-```
-
-Run without `--max-batches` to train on all frames. This remains a small-data
-loader that holds the selected camera images in RAM.
-
-## Train latent diffusion
-
-Use a trained spatial VAE, then run DiT training:
-
-```bash
-conda activate cosmo
-python train_vae.py --output-dir runs/vae_spatial
-python train_dit.py
-```
-
-`dit.train.vae_checkpoint` in `config.yaml` selects the frozen VAE. The older
-vector-bottleneck checkpoints cannot be used. Override the path with
-`--vae-checkpoint /path/to/best.pt` if needed.
-
-The script splits episodes, encodes frames once into CPU-cached latents, and
-normalizes them using training-set statistics. Each training batch samples a
-diffusion timestep and Gaussian noise, adds noise to the clean latents, then
-trains DiT using noise-prediction MSE. Validation reuses fixed random noise and
-timesteps for comparable epoch losses. Every frame currently uses the configured
-`label_id`; this is a single-frame, single-task experiment without action conditioning.
-
-Checkpoints in `runs/dit/` include the DiT weights, optimizer, noise schedule,
-and latent normalization statistics needed for sampling. Reverse sampling is a
-separate step; this script trains noise prediction only. The actual VAE weights
-remain in the referenced VAE checkpoint, so retain that file as well.
-
-```bash
-# Small test: encode only two batches per split and train for one epoch.
-python train_dit.py --epochs 1 --max-batches 2 --device cpu --output-dir runs/dit_test
-tensorboard --logdir runs/dit/tensorboard
-```
-
-Run without `--max-batches` for the full dataset. Use a different output directory
-for each experiment to preserve previous checkpoints.
-
-## Train the action-conditioned world model
-
-```bash
-conda activate cosmo
-python train_wm.py
-# Quick end-to-end check:
-python train_wm.py --epochs 1 --max-batches 2 --device cpu --output-dir runs/wm_test
-tensorboard --logdir runs/wm/tensorboard
-```
-
-`train_wm.py` uses `wm_model.py`, with the DiT model/training/diffusion defaults
-and the history/action/state dimensions under `wam.model` in `config.yaml`.
-Training/diffusion settings can be overridden under `wam.train` and
-`wam.diffusion`. The default output directory is `runs/wm`.
-
-Each example uses K ordered history frames and predicts the next frame:
-
-```text
-history:        observations[s : s+K]
-actions:        actions[s : s+K]
-current state:  proprioception[s+K-1]
-target:         observation[s+K]
-```
-
-The final action causes the transition from the latest history frame to the
-target. Windows stay within episodes and do not cross termination/truncation
-boundaries. Proprioception contains seven joint positions and gripper opening
-width, computed as `sum(abs(gripper_qpos))` because the two finger coordinates
-have opposite signs.
-
-Only the target latent gets diffusion noise. History uses the same training-set
-latent normalization and remains clean. Episode latents are cached once in RAM;
-overlapping windows reference those latents rather than duplicating them.
-`--max-batches` limits the number of windows and the encoding work for a small
-test. Checkpoints store normalization, window alignment, state-field definitions,
-and the referenced frozen VAE checkpoint. This trains next-frame noise prediction;
-reverse sampling and rollout evaluation are separate steps.

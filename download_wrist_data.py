@@ -15,6 +15,7 @@ import concurrent.futures as cf
 import json
 from pathlib import Path
 import re
+import time
 import urllib.request
 
 REPO = 'HuggingFaceVLA/community_dataset_v3'
@@ -79,10 +80,20 @@ def main():
         if args.list:
             return
     from huggingface_hub import snapshot_download
+    from huggingface_hub.errors import HfHubHTTPError
     selected = json.loads(list_path.read_text())[:args.limit]
-    patterns = [p for d in selected for p in (f"{d['path']}/meta/*", f"{d['path']}/data/**",
-                                              f"{d['path']}/videos/**/{d['wrist']}/*")]
-    snapshot_download(REPO, repo_type='dataset', local_dir=args.out, allow_patterns=patterns, max_workers=8)
+    for number, d in enumerate(selected, 1):
+        patterns = [f"{d['path']}/meta/*", f"{d['path']}/data/**", f"{d['path']}/videos/**/{d['wrist']}/*"]
+        while True:  # the Hub allows ~1000 requests per 5 minutes; files already present are skipped
+            try:
+                snapshot_download(REPO, repo_type='dataset', local_dir=args.out, allow_patterns=patterns, max_workers=8)
+                break
+            except HfHubHTTPError as error:
+                if getattr(error.response, 'status_code', None) != 429:
+                    raise
+                print('  rate limited; waiting 5 minutes', flush=True)
+                time.sleep(300)
+        print(f"[{number}/{len(selected)}] {d['path']}: {d['episodes']} episodes", flush=True)
     print(f'Downloaded {len(selected)} datasets to {args.out}')
 
 

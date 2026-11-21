@@ -1,18 +1,20 @@
-# Model training, data loading, and TensorBoard.
+# Training, data conversion and evaluation.
 torch>=2.0
 numpy>=1.26,<2
 Pillow
-h5py
 pyyaml
 tensorboard
-pyarrow<20  # convert_libero.py; 20+ requires NumPy 2.
+matplotlib
+pyarrow<20  # LIBERO/LeRobot parquet; 20+ requires NumPy 2
+av  # LeRobot video decoding (AV1/H.264)
+huggingface_hub  # downloading datasets
+transformers>=4.45,<5  # instruction embeddings (embed_instructions.py)
 
-# LIBERO simulation, rendering, and video recording.
-# Install LIBERO itself from its source checkout (see README.md).
+# LIBERO simulator (eval_sim.py, benchmark_sim.py, eval_dream.py). Put the LIBERO
+# checkout on the venv's path (see README.md).
 robosuite==1.4.1
 mujoco==3.2.3
 opencv-python>=4.8,<4.12
-matplotlib
 bddl==1.0.1
 future
 easydict
