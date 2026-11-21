@@ -13,6 +13,7 @@ camera order. Only metadata, parquet data and the wrist video stream are downloa
 import argparse
 import concurrent.futures as cf
 import json
+import os
 from pathlib import Path
 import re
 import time
@@ -79,21 +80,42 @@ def main():
               f'{sum(d["frames"] for d in selected)} frames -> {list_path}')
         if args.list:
             return
-    from huggingface_hub import snapshot_download
-    from huggingface_hub.errors import HfHubHTTPError
+    # Fetch each file by its known path: listing this large repository and the xet backend
+    # both spend the API quota (~1000 requests / 5 min); plain file downloads have a larger one.
+    os.environ.setdefault('HF_HUB_DISABLE_XET', '1')
+    from huggingface_hub import hf_hub_download
+    from huggingface_hub.errors import EntryNotFoundError, HfHubHTTPError, LocalEntryNotFoundError
+
+    def fetch(filename):
+        while True:
+            try:
+                return hf_hub_download(REPO, filename, repo_type='dataset', local_dir=args.out)
+            except EntryNotFoundError as error:
+                if not isinstance(error, LocalEntryNotFoundError):  # genuinely missing on the Hub
+                    print(f'  missing on the Hub, skipped: {filename}', flush=True)
+                    return None
+                time.sleep(60)  # a 429 during the initial file check (no response attached)
+            except HfHubHTTPError as error:
+                if '429' not in str(error):
+                    raise
+                time.sleep(60)  # rate limited (~5000 file requests / 5 min): wait and retry
+
     selected = json.loads(list_path.read_text())[:args.limit]
     for number, d in enumerate(selected, 1):
-        patterns = [f"{d['path']}/meta/*", f"{d['path']}/data/**", f"{d['path']}/videos/**/{d['wrist']}/*"]
-        while True:  # the Hub allows ~1000 requests per 5 minutes; files already present are skipped
-            try:
-                snapshot_download(REPO, repo_type='dataset', local_dir=args.out, allow_patterns=patterns, max_workers=8)
-                break
-            except HfHubHTTPError as error:
-                if getattr(error.response, 'status_code', None) != 429:
-                    raise
-                print('  rate limited; waiting 5 minutes', flush=True)
-                time.sleep(300)
-        print(f"[{number}/{len(selected)}] {d['path']}: {d['episodes']} episodes", flush=True)
+        meta = [f"{d['path']}/meta/{name}" for name in ('info.json', 'tasks.jsonl', 'episodes.jsonl')]
+        info = json.loads(Path(fetch(meta[0])).read_text())
+        episodes_file = fetch(meta[2])  # actual episode indices: cleaned datasets can have gaps
+        indices = [json.loads(line)['episode_index'] for line in Path(episodes_file).read_text().splitlines() if line]
+        files = meta[1:2]
+        for episode in indices:
+            chunk = episode // info['chunks_size']
+            files.append(f"{d['path']}/" + info['data_path'].format(episode_chunk=chunk, episode_index=episode))
+            files.append(f"{d['path']}/" + info['video_path'].format(episode_chunk=chunk, video_key=d['wrist'],
+                                                                      episode_index=episode))
+        files = [f for f in files if not (args.out / f).exists()]
+        with cf.ThreadPoolExecutor(8) as pool:
+            list(pool.map(fetch, files))
+        print(f"[{number}/{len(selected)}] {d['path']}: {d['episodes']} episodes ({len(files)} files fetched)", flush=True)
     print(f'Downloaded {len(selected)} datasets to {args.out}')
 
 
