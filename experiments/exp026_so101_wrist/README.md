@@ -1,6 +1,6 @@
 # exp026: SO-100/101 wrist-camera pretraining (VAE + WAM)
 
-**Status:** running
+**Status:** done (arm dynamics and policy learned; frame predictions blurry)
 **Date:** 2026-11-21
 **Builds on:** the current recipe (`config.yaml`, = exp025) on new data
 
@@ -73,8 +73,61 @@ mkdir -p runs/exp026_so101_wrist
 
 ## Results
 
-Pending.
+**VAE** (8 epochs, ~40 min/epoch): val MSE 0.00099 on held-out real wrist frames (epoch 1:
+0.0020), still slowly improving. Reconstructions keep the gripper, objects and layout;
+fine textures are blurred.
+
+**WAM** (stopped by the 24 h budget after 21 epochs, ~70 min/epoch, including one-time
+encoding of 12,656 episodes into a 48 GB float16 latent cache). `best.pt` = epoch 17 (val
+policy action MSE 7.89).
+
+Per-epoch sampled metrics (raw units: joint degrees²; relative actions):
+
+| | epoch 1 | epoch 9 | epoch 20 | baseline |
+| --- | ---: | ---: | ---: | --- |
+| val next-state MSE (world mode) | 28.3 | 4.22 | **2.92** | keep current: 65.5 |
+| **test** next-state MSE (10 unseen datasets) | 30.4 | 5.66 | **4.77** | keep current: 50.0 |
+| val policy action-chunk MSE | 12.5 | 8.95 | 8.62 (best 7.89 at 17) | repeat last: 17.5 |
+| **test** policy action-chunk MSE | 12.2 | 10.65 | **9.50** | repeat last: 9.96 |
+| val frame v-loss | 0.495 | 0.414 | 0.401 | — |
+
+Offline evaluation of `best.pt` (`eval_wam.py`, 128 rollouts on 64 held-out episodes of training
+datasets, own state fed back; policy on 2,000 val windows):
+
+| step | pixel MSE WAM | copy last real frame | state MSE WAM | keep start state |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.0061 | 0.0086 | 1.72 | 2.69 |
+| 10 | 0.0226 | 0.0476 | 5.83 | 319 |
+| 30 | 0.0315 | 0.0642 | 16.3 | 1,524 |
+
+| policy (raw) | first action MSE | chunk MSE | gripper sign |
+| --- | ---: | ---: | ---: |
+| policy mode | 1.78 | **8.73** | 0.937 |
+| joint mode | 1.88 | 8.89 | 0.925 |
+| repeat last action | 1.91 | 18.36 | 0.970 |
+
+- **Arm dynamics are learned and transfer.** The predicted robot state, rolled out on its
+  own, is 50-90× more accurate than holding still over 10-30 steps. On 10 datasets never
+  seen in training, the one-step state error is 10× below holding still.
+- **Policy:** action chunks are 2× better than repeating the last action on seen datasets;
+  on unseen datasets it is slightly better than repeat-last only after ~20 epochs.
+- **Frames are poor.** Predictions are blurry from the first step (colored blobs of the
+  scene), and grey mush by step 10 (`wam/eval/world_rollout_example_*.png`). Pixel MSE beats
+  copy-last only because, with a moving wrist camera, a blurry average scores better than
+  a sharp but misaligned frame. The frame loss plateaued (0.414 -> 0.401 over epochs 9-20).
 
 ## Conclusion and next steps
 
-Pending.
+The pretraining gives what fine-tuning most needs, shared SO-101 arm dynamics and a
+reasonable policy prior, but not a usable image world model for wrist views. A moving
+camera makes every pixel change every step, across 236 different real scenes, and the 51M
+model underfits it (frame v-loss 0.40 vs ~0.25 on LIBERO).
+
+Next candidates:
+
+- Fine-tune on the user's own SO-101 demos (one scene, one camera mount): the most
+  direct test, and frames should be much easier in a single scene.
+- For better pretrained frames: a larger model and/or attention across time between the 8
+  generated frames (frame tokens per step), since camera motion dominates the image.
+- Learning curve (10% / 30% of datasets, from the latent cache) to see whether more data or
+  more capacity is the limit.

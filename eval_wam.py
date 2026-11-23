@@ -96,7 +96,7 @@ def world_rollout(model, data, starts, horizon, alpha_bars, steps, generator):
     device = alpha_bars.device
     K, A, F = data.history_len, data.action_chunk, model.frame_chunk
     episodes = [data.episodes[e] for e, _ in starts]
-    history = torch.stack([ep['z'][s:s + K] for ep, (_, s) in zip(episodes, starts)]).to(device)
+    history = torch.stack([ep['z'][s:s + K] for ep, (_, s) in zip(episodes, starts)]).float().to(device)  # float16 cache
     state = torch.stack([ep['proprio'][s + K - 1] for ep, (_, s) in zip(episodes, starts)]).to(device)
     text = torch.stack([data.text_table[ep['prompt']] for ep in episodes]).to(device)
     C = history.shape[2]
@@ -126,6 +126,7 @@ def main():
     parser.add_argument('--starts', type=int, nargs='+', default=[0, 10, 20])
     parser.add_argument('--batch-size', type=int, default=64)
     parser.add_argument('--policy-windows', type=int, default=2000, help='evenly spaced validation windows for the policy part')
+    parser.add_argument('--rollout-episodes', type=int, default=64, help='evenly spaced validation episodes for rollouts')
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     args = parser.parse_args()
@@ -138,7 +139,9 @@ def main():
     o_mean, o_std = stats['proprio_mean'].to(device), stats['proprio_std'].to(device)
     latent_mean, latent_std = [x.to(device) for x in stats['latent']]
     alpha_bars = torch.cumprod(1 - checkpoint['betas'].to(device), dim=0)
-    frames = [np.load(path)[settings['camera']] for path in data.files]
+    # Rollouts use a subset of episodes; only their camera frames are loaded.
+    rollout_episodes = sorted(set(np.linspace(0, len(data.episodes) - 1, min(args.rollout_episodes, len(data.episodes))).astype(int).tolist()))
+    frames = {e: np.load(data.files[e])[settings['camera']] for e in rollout_episodes}
     real = lambda e, i: torch.from_numpy(frames[e][i]).permute(2, 0, 1).float().div(255).to(device)
     decode = lambda z: vae.decoder(z * latent_std + latent_mean).clamp(0, 1)
     to_uint8 = lambda image: (image.clamp(0, 1).permute(1, 2, 0).cpu().numpy() * 255).round().astype(np.uint8)
@@ -146,7 +149,7 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. World-model rollout with the model's own state estimates.
-    starts = [(e, s) for e in range(len(data.episodes)) for s in args.starts
+    starts = [(e, s) for e in rollout_episodes for s in args.starts
               if s + K + args.horizon <= len(data.episodes[e]['z'])]
     pixel = {key: torch.zeros(args.horizon) for key in ('wam', 'baseline')}
     state_err = {key: torch.zeros(args.horizon) for key in ('wam', 'baseline')}
