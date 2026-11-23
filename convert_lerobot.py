@@ -1,4 +1,5 @@
-"""Convert LeRobot v2.1 datasets (per-episode parquet + MP4) into Cosmo episode files.
+"""Convert LeRobot datasets (v2.1: per-episode parquet + MP4; v3.0: episodes concatenated
+into shared files) into Cosmo episode files.
 
 Keeps one camera (e.g. the wrist camera), center-cropped to a square and resized, and
 subsamples to a target rate. For a stride of k frames, transition i goes from frame k*i to
@@ -30,6 +31,70 @@ def decode(path, size):
             left, top = (image.width - side) // 2, (image.height - side) // 2
             frames.append(np.asarray(image.crop((left, top, left + side, top + side)).resize((size, size), Image.BILINEAR)))
     return np.stack(frames)
+
+
+def crop_resize(image, size):
+    side = min(image.size)
+    left, top = (image.width - side) // 2, (image.height - side) // 2
+    return np.asarray(image.crop((left, top, left + side, top + side)).resize((size, size), Image.BILINEAR))
+
+
+def save_episode(path, frames, table, stride, fps, prompt, episode, root, camera, robot_type):
+    """Subsample one episode (frames + its data rows) and write it."""
+    n = min(len(frames), len(table['action']))  # videos can be a frame shorter/longer than the data
+    keep = np.arange(0, n, stride)
+    if len(keep) < 2:
+        return False
+    actions = np.asarray(table['action'], dtype=np.float32)
+    transitions = len(keep) - 1
+    truncated = np.zeros(transitions, dtype=bool)
+    truncated[-1] = True
+    np.savez_compressed(
+        path, wrist_rgb=np.stack(frames)[keep], state=np.asarray(table['observation.state'], dtype=np.float32)[keep],
+        actions=actions[keep[:-1] + stride - 1], dones=np.zeros(transitions, dtype=bool), truncated=truncated,
+        timestamps=np.asarray(table['timestamp'], dtype=np.float64)[keep], control_hz=fps / stride, prompt=prompt,
+        episode_index=episode, source=str(root), camera=camera, robot_type=robot_type, schema_version=1)
+    return True
+
+
+def convert_video_file_v3(root, camera, out_dir, target_hz, size, video, episodes):
+    """v3.0: decode one shared video file once, streaming frames into its episodes by timestamp."""
+    info = json.loads((root / 'meta' / 'info.json').read_text())
+    stride = max(1, round(info['fps'] / target_hz))
+    rows = {}
+    for data_file in {(e['data/chunk_index'], e['data/file_index']) for e in episodes}:
+        table = pq.read_table(root / info['data_path'].format(chunk_index=data_file[0], file_index=data_file[1]),
+                              columns=['episode_index', 'action', 'observation.state', 'timestamp']).to_pydict()
+        for i, episode in enumerate(table['episode_index']):
+            row = rows.setdefault(episode, {'action': [], 'observation.state': [], 'timestamp': []})
+            for key in row:
+                row[key].append(table[key][i])
+    pending = sorted(episodes, key=lambda e: e[f'videos/{camera}/from_timestamp'])
+    pending = [e for e in pending if not (out_dir / f"episode_{e['episode_index']:06d}.npz").exists()]
+    converted, frames, start, end = 0, [], None, None
+    with av.open(str(video)) as container:
+        for frame in container.decode(video=0):
+            if not pending:
+                break
+            t = float(frame.pts * frame.time_base)
+            episode = pending[0]
+            start, end = episode[f'videos/{camera}/from_timestamp'], episode[f'videos/{camera}/to_timestamp']
+            if t < start - 1e-3:
+                continue
+            if t >= end - 1e-3:  # this episode's window is over: write it, move to the next
+                index = episode['episode_index']
+                converted += save_episode(out_dir / f'episode_{index:06d}.npz', frames, rows[index], stride, info['fps'],
+                                          episode['tasks'][0], index, root, camera, str(info.get('robot_type')))
+                pending.pop(0)
+                frames = []
+                if not pending or t < pending[0][f'videos/{camera}/from_timestamp'] - 1e-3:
+                    continue
+            frames.append(crop_resize(frame.to_image(), size))
+    if pending and frames:  # the last episode ends with the file
+        index = pending[0]['episode_index']
+        converted += save_episode(out_dir / f'episode_{index:06d}.npz', frames, rows[index], stride, info['fps'],
+                                  pending[0]['tasks'][0], index, root, camera, str(info.get('robot_type')))
+    return converted
 
 
 def convert_dataset(root, camera, out_dir, target_hz, size):
@@ -85,10 +150,27 @@ def main():
     else:
         jobs = [(args.root, args.camera, args.out / args.root.name)]
     jobs = [job for job in jobs if (job[0] / 'meta' / 'info.json').exists()]
+    tasks = []
+    for root, camera, out_dir in jobs:
+        info = json.loads((root / 'meta' / 'info.json').read_text())
+        if not str(info.get('codebase_version')).startswith('v3'):
+            tasks.append((convert_dataset, (root, camera, out_dir, args.hz, args.size), root))
+            continue
+        # v3.0: one job per shared video file, with the episodes it contains.
+        episodes = [row for f in sorted((root / 'meta' / 'episodes').rglob('*.parquet'))
+                    for row in pq.read_table(f).to_pylist()]
+        out_dir.mkdir(parents=True, exist_ok=True)
+        by_video = {}
+        for e in episodes:
+            key = (e[f'videos/{camera}/chunk_index'], e[f'videos/{camera}/file_index'])
+            by_video.setdefault(key, []).append(e)
+        for (chunk, file), group in sorted(by_video.items()):
+            video = root / info['video_path'].format(video_key=camera, chunk_index=chunk, file_index=file)
+            tasks.append((convert_video_file_v3, (root, camera, out_dir, args.hz, args.size, video, group), video))
     with cf.ProcessPoolExecutor(args.workers) as pool:
-        futures = {pool.submit(convert_dataset, *job, args.hz, args.size): job for job in jobs}
+        futures = {pool.submit(fn, *fn_args): label for fn, fn_args, label in tasks}
         for future in cf.as_completed(futures):
-            root = futures[future][0]
+            root = futures[future]
             try:
                 print(f'{root}: {future.result()} episodes', flush=True)
             except Exception as error:
