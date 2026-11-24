@@ -9,13 +9,14 @@ actions. The same network works as:
 - a **policy**: given observations and an instruction, it outputs actions;
 - or both together.
 
-Results on LIBERO (details in `experiment.md` and `experiments/`):
+Results (all experiments, configs and write-ups are on the [`exp` branch](../../tree/exp)):
 
 | | Result |
 | --- | --- |
 | Policy, LIBERO simulator, 36 training tasks × 50 episodes | **81.4% success** (spatial 84%, goal 89%, long-horizon 58%, object 94%) |
 | World model, imagined 100-step rollouts vs the simulator | mean pixel error 0.002-0.006, about half that of the first working version; beats copying the last frame |
 | Held-out tasks (unseen instructions) | 0%: skills transfer, new instructions do not |
+| Real SO-101 wrist camera, one scene (500 demos, offline on held-out episodes) | sharp 30-step imagined rollouts (pixel error 4× below copying the last frame at 10 steps); action chunks 27× more accurate than repeating the last action |
 
 ## Setup
 
@@ -51,7 +52,6 @@ Headless rendering uses EGL (`MUJOCO_GL=egl`, set by the scripts).
 | `eval_sim.py`, `benchmark_sim.py` | LIBERO simulator: closed-loop success for one task, or the full benchmark |
 | `eval_dream.py` | Synthetic-data quality: the WAM dreams whole episodes, replayed in the simulator |
 | `utils.py` | Config loading, episode splits, quaternion helpers, run metadata |
-| `experiment.md`, `experiments/` | Experiment guideline, index and per-experiment configs/results |
 
 ## Model
 
@@ -118,12 +118,16 @@ Each episode is an `episode_*.npz` with T transitions:
   imagined clips from real frames are reliable.
 - The LIBERO demos have no-op actions removed; start padding is needed for stationary starts.
 
-## Reproducing earlier experiments
+## Experiments
 
-The code was slimmed down to the current recipe. Experiments exp001-exp025 used options and
-scripts that were removed since (the pre-WAM world model, DiT baseline, random play,
-self-forcing, ...). Their code is at the git tag `pre-cleanup`:
+This branch holds only the current recipe. The full experiment history (27 experiments,
+each with its config and a write-up of what worked and what did not, plus the experiment
+guideline and index) is on the `exp` branch:
 
 ```bash
-git checkout pre-cleanup
+git checkout exp    # experiment.md, experiments/expNNN_*/
 ```
+
+Experiments exp001-exp025 used options and scripts that were removed when the code was
+slimmed down (the pre-WAM world model, DiT baseline, random play, self-forcing, ...); that
+code is at the git tag `pre-cleanup`.
