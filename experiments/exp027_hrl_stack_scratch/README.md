@@ -1,6 +1,6 @@
 # exp027: VAE + WAM from scratch on one real wrist-camera scene (HRL-Group stacking data)
 
-**Status:** running
+**Status:** done (sharp, accurate rollouts and a strong policy on one real wrist scene)
 **Date:** 2026-11-23
 **Builds on:** exp026 recipe (SO-101 settings), trained from scratch
 
@@ -47,8 +47,53 @@ C=experiments/exp027_hrl_stack_scratch/config.yaml
 
 ## Results
 
-Pending.
+**VAE** (10 epochs, ~25 min/epoch): val MSE **0.00035** (exp026 community VAE: 0.00099).
+Epoch 1 had a color shift (yellow cube decoded green) and a purple smudge; both gone by the end.
+
+**WAM** (50 epochs, ~20 min/epoch, from scratch). `best.pt` = epoch 41.
+
+| epoch | 1 | 10 | 20 | 30 | 41 (best) | 50 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| val frame v-loss | 0.783 | 0.232 | 0.205 | 0.192 | — | 0.185 |
+| val policy action MSE (raw) | 2.74 | 0.62 | 0.25 | 0.14 | **0.105** | 0.131 |
+
+(exp026 on 236 scenes plateaued at frame v-loss 0.40.)
+
+**Offline evaluation** (`eval_wam.py`, best.pt, 186 rollouts from steps 0/100/300 of held-out
+episodes, own state fed back; policy on 2,000 val windows):
+
+| step | pixel MSE WAM | copy last real frame | state MSE WAM | keep start state |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.0012 | 0.0016 | 0.28 | 1.33 |
+| 5 | 0.0018 | 0.0078 | 0.40 | 26.8 |
+| 10 | **0.0029** | 0.0125 | 0.84 | 65.5 |
+| 20 | 0.0044 | 0.0180 | 1.33 | 142 |
+| 30 | **0.0061** | 0.0224 | 2.20 | 223 |
+
+| policy (raw) | first action MSE | chunk MSE | gripper sign |
+| --- | ---: | ---: | ---: |
+| policy mode | **0.040** | **0.080** | 0.975 |
+| joint mode | 0.055 | 0.107 | 0.970 |
+| repeat last action | 0.288 | 2.133 | 0.993 |
+
+Visually (`wam/eval/world_rollout_example_*.png`): **sharp, accurate 30-step rollouts**. The
+predicted wrist view pans across the tray with the real one, keeps all three cubes and
+the tray outline, and follows a held cube while the tray slides out of view. Small
+defects: the gripper fingers fade slightly by ~step 20, and occasional color tints.
 
 ## Conclusion and next steps
 
-Pending.
+**On one real wrist-camera scene the model learns both a good world model and a strong
+policy.** Frames are 4× better than copy-last at 10 steps and stay sharp to 30. The
+rolled-out state is ~100× better than holding still. Action chunks are 27× better than
+repeating the last action, and the first action is 7× better. So exp026's blurry frames
+came from the diversity of 236 real scenes (underfitting), not from the moving wrist
+camera.
+
+Next candidates:
+
+- Closed-loop test on the real SO-101 (needs an inference loop: wrist camera + joint state
+  in, 8-action chunk out, through LeRobot's robot API).
+- Fine-tune exp026 (community pretraining) on the same data and compare with this
+  from-scratch run (does pretraining help, especially with fewer demos?).
+- Data-efficiency curve: train on 50 / 100 / 200 episodes to see how many demos a new task needs.
