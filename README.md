@@ -82,6 +82,8 @@ Headless rendering uses EGL (`MUJOCO_GL=egl`, set by the scripts).
 | `eval_wam.py` | Offline evaluation: world-model rollouts and policy action error on validation episodes |
 | `eval_sim.py`, `benchmark_sim.py` | LIBERO simulator: closed-loop success for one task, or the full benchmark |
 | `eval_dream.py` | Synthetic-data quality: the WAM dreams whole episodes, replayed in the simulator |
+| `run_so101.py` | Run a trained WAM on an SO-100/101 arm (LeRobot), live wrist view next to the model's dream |
+| `export_model.py` | Export a run as release files (`wam.pt`, `vae.pt`: weights, config, statistics) |
 | `utils.py` | Config loading, episode splits, quaternion helpers, run metadata |
 
 ## Model
@@ -139,6 +141,23 @@ Use the same settings with `data_dir: data/my_robot` and `test_tasks: []` (valid
 random 20% of episodes). With ~500 demonstrations of one setup, VAE and WAM trained from
 scratch give the real-robot results above (VAE ~4 h, WAM ~17 h on an RTX 3090). To start
 from a pretrained WAM instead, set `init_checkpoint`.
+
+## Pretrained model and real robot
+
+[`Mandred009/cosmo-wam-so101-cubes`](https://huggingface.co/Mandred009/cosmo-wam-so101-cubes)
+is the SO-101 wrist-camera model from the results above (two cube tasks, one scene). Run it,
+or your own export, on an arm in a LeRobot environment (`pip install lerobot`, Python ≥ 3.12):
+
+```bash
+python run_so101.py Mandred009/cosmo-wam-so101-cubes --port /dev/ttyACM0 --camera 0 \
+    --robot-id my_follower --task "Pick up the cube and place it in the tray" --dry-run
+```
+
+A window shows the live wrist view next to the frames the model expects, and each run is
+saved as a side-by-side MP4 in `rollouts/`. `--dry-run` plans and dreams while the arm holds
+still; remove it to let the model move the arm. Planning (joint mode, 10 DDIM steps) takes
+~0.1 s per 8-action chunk on an RTX 3090; the arm executes 4 actions per chunk at 15 Hz.
+The model only knows its training setup; for another scene, train on your own demonstrations.
 
 ## Episode format
 
