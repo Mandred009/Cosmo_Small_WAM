@@ -12,7 +12,7 @@ Train a fresh model on `Mandred009/so101_stack_cosmo_wam_20261125_120238`, a new
 
 ## Data
 
-LeRobot v3.0, SO-101 (`so_follower`), wrist camera only (480×640, 30 fps, AV1), 6-D joint
+Teleoperated demonstrations. LeRobot v3.0, SO-101 (`so_follower`), wrist camera only (480×640, 30 fps, AV1), 6-D joint
 state and actions. 31 episodes, 60,606 frames (median 1,844 = 61 s), one instruction:
 "Pick up one cube and stack it on top of the other cube". Converted to 256×256 at 15 Hz:
 30,310 frames, 2.6 GB. Validation: 20% of episodes (6), seed 42.
