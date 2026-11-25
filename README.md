@@ -1,22 +1,53 @@
-# Cosmo
+# Cosmo: a small world-action model
 
-A small world-action model (WAM) for robot manipulation, built from scratch in PyTorch.
-One latent diffusion transformer (~52M parameters) on top of a convolutional VAE (~41M)
-jointly predicts the next camera frames, the next robot states and a chunk of future
-actions. The same network works as:
+A small world-action model (WAM) for robot manipulation, built from scratch in PyTorch and
+trained on a single GPU. One latent diffusion transformer (~52M parameters) on top of a
+convolutional VAE (~41M) jointly predicts the next camera frames, the next robot states
+and a chunk of future actions. The same network works as:
 
 - a **world model**: given actions, it imagines future frames and robot states;
 - a **policy**: given observations and an instruction, it outputs actions;
 - or both together.
 
-Results (all experiments, configs and write-ups are on the [`exp` branch](../../tree/exp)):
+<p align="center">
+  <img src="assets/libero_policy.gif" width="576" alt="The WAM as a policy: six LIBERO tasks solved in the simulator"><br>
+  <em>As a policy: closed-loop LIBERO episodes, one model for all tasks.</em>
+</p>
+
+<p align="center">
+  <img src="assets/dream_vs_sim.gif" width="448" alt="Left: episode imagined by the WAM; right: the simulator replaying the same actions"><br>
+  <em>As a world model: the WAM imagines a whole episode (left) while the simulator replays its actions (right).</em>
+</p>
+
+## Results
+
+**LIBERO (simulation)**, one model trained on 36 tasks, held-out episodes, openpi protocol:
 
 | | Result |
 | --- | --- |
-| Policy, LIBERO simulator, 36 training tasks × 50 episodes | **81.4% success** (spatial 84%, goal 89%, long-horizon 58%, object 94%) |
-| World model, imagined 100-step rollouts vs the simulator | mean pixel error 0.002-0.006, about half that of the first working version; beats copying the last frame |
+| Policy, 36 tasks × 50 episodes | **81.4% success** (spatial 84%, goal 89%, long-horizon 58%, object 94%) |
+| World model, imagined 100-step rollouts vs the simulator | mean pixel error 0.002-0.006; beats copying the last frame |
 | Held-out tasks (unseen instructions) | 0%: skills transfer, new instructions do not |
-| Real SO-101 wrist camera, one scene (500 demos, offline on held-out episodes) | sharp 30-step imagined rollouts (pixel error 4× below copying the last frame at 10 steps); action chunks 27× more accurate than repeating the last action |
+
+**Real SO-101 arm, wrist camera only**, one scene with two cube tasks (500 demonstrations),
+offline on held-out episodes:
+
+| | Result |
+| --- | --- |
+| World model, 30-step imagined rollouts | sharp; pixel error 4× below copying the last frame at 10 steps, 3.7× at 30 |
+| Robot state, rolled out from own predictions | ~100× more accurate than holding still |
+| Policy, 8-action chunks | 27× more accurate than repeating the last action |
+
+Pretraining on 236 public SO-100/101 wrist-camera datasets (12.6k episodes) learns the arm
+dynamics and transfers state prediction to unseen datasets, but frames across that many
+different scenes stay blurry at this model size. Fine-tuning on one setup is the intended use.
+
+**What this is and isn't.** The architecture combines known ideas (DiT with adaLN-Zero,
+latent diffusion, GameNGen-style noisy history, UWM-style separate timesteps for frames and
+actions) rather than introducing a new one. The goal is a compact, fully open, reproducible
+pipeline from raw data to a simulator benchmark and real-robot data, small enough to train
+and study on one consumer GPU. Every design decision is backed by a documented experiment
+on the [`exp` branch](../../tree/exp), including the ones that failed.
 
 ## Setup
 
@@ -46,7 +77,7 @@ Headless rendering uses EGL (`MUJOCO_GL=egl`, set by the scripts).
 | `wam.py` | World-action model (`WAMDiT`) and its DDIM sampler (`wam_sample`) |
 | `train_wam.py` | WAM training: dataset, losses, per-epoch sampled metrics, checkpoints |
 | `convert_libero.py` | LIBERO demos (`physical-intelligence/libero` on the Hugging Face Hub) → episode files |
-| `download_wrist_data.py`, `convert_lerobot.py` | SO-100/101 wrist-camera data from LeRobot's community collection → episode files |
+| `download_wrist_data.py`, `convert_lerobot.py` | LeRobot datasets (v2.1 and v3.0; community SO-100/101 data or your own recordings) → episode files |
 | `embed_instructions.py` | Instruction embeddings (frozen Qwen2.5-0.5B-Instruct) for language conditioning |
 | `eval_wam.py` | Offline evaluation: world-model rollouts and policy action error on validation episodes |
 | `eval_sim.py`, `benchmark_sim.py` | LIBERO simulator: closed-loop success for one task, or the full benchmark |
@@ -95,9 +126,19 @@ HF_HUB_OFFLINE=1 .venv/bin/python embed_instructions.py data/so101_wrist
 Then copy `config.yaml` and set, in both sections, `data_dir: data/so101_wrist` and
 `camera: wrist_rgb`. In `wam`, set `proprio_source: state`, `relative_actions: true`,
 `pad_action: [0, 0, 0, 0, 0, 0]`, `no_actions: 6` and `obs_len: 6`, and choose
-`test_tasks`/`val_dir` from the converted folders. To fine-tune on your own LeRobot
-recordings, convert them with `convert_lerobot.py <dataset> --camera observation.images.<wrist>`,
-embed their instructions, and train with `init_checkpoint` set to the pretrained WAM.
+`test_tasks`/`val_dir` from the converted folders.
+
+**Your own robot.** Recordings from `lerobot-record` (LeRobot v3.0) convert directly:
+
+```bash
+.venv/bin/python convert_lerobot.py /path/to/my_dataset --camera observation.images.wrist --out data/my_robot
+HF_HUB_OFFLINE=1 .venv/bin/python embed_instructions.py data/my_robot
+```
+
+Use the same settings with `data_dir: data/my_robot` and `test_tasks: []` (validation is a
+random 20% of episodes). With ~500 demonstrations of one setup, VAE and WAM trained from
+scratch give the real-robot results above (VAE ~4 h, WAM ~17 h on an RTX 3090). To start
+from a pretrained WAM instead, set `init_checkpoint`.
 
 ## Episode format
 
@@ -131,3 +172,21 @@ git checkout exp    # experiment.md, experiments/expNNN_*/
 Experiments exp001-exp025 used options and scripts that were removed when the code was
 slimmed down (the pre-WAM world model, DiT baseline, random play, self-forcing, ...); that
 code is at the git tag `pre-cleanup`.
+
+## Acknowledgements
+
+Cosmo builds on ideas and data from:
+
+- [DiT](https://arxiv.org/abs/2212.09748) (diffusion transformer, adaLN-Zero) and
+  [latent diffusion](https://arxiv.org/abs/2112.10752);
+- [v-prediction](https://arxiv.org/abs/2202.00512) (progressive distillation);
+- [GameNGen](https://arxiv.org/abs/2408.14837) and [DIAMOND](https://arxiv.org/abs/2405.12399)
+  (diffusion world models with noise-augmented history);
+- [Unified World Models](https://arxiv.org/abs/2504.02792) (joint diffusion of frames and
+  actions with separate timesteps);
+- [Diffusion Policy](https://arxiv.org/abs/2303.04137) and [ACT](https://arxiv.org/abs/2304.13705) (action chunks);
+- [LIBERO](https://github.com/Lifelong-Robot-Learning/LIBERO) (benchmark) and
+  [openpi](https://github.com/Physical-Intelligence/openpi) (`physical-intelligence/libero` data and evaluation protocol);
+- [LeRobot](https://github.com/huggingface/lerobot) and its community SO-100/101 datasets;
+- [Qwen2.5](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct) (frozen instruction embeddings).
+
