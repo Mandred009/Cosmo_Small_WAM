@@ -190,3 +190,7 @@ Cosmo builds on ideas and data from:
 - [LeRobot](https://github.com/huggingface/lerobot) and its community SO-100/101 datasets;
 - [Qwen2.5](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct) (frozen instruction embeddings).
 
+
+## License
+
+MIT (see [LICENSE](LICENSE)). Datasets and pretrained models keep their own licenses.
