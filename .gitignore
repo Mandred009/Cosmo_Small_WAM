@@ -13,3 +13,5 @@ videos/
 data/random_play/
 runs/
 data/
+release/
+rollouts/
