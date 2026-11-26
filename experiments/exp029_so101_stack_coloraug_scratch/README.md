@@ -45,7 +45,7 @@ C=experiments/exp029_so101_stack_coloraug_scratch/config.yaml
 **VAE** (14 epochs): val MSE **0.00048** (exp028: 0.00051).
 
 **WAM** (84 epochs, ~190k steps): the same overfitting as exp028. Val loss is lowest at epoch ~18
-(0.83, the same minimum as exp028) and rises to 1.08; `best.pt` = epoch 82 (val policy MSE 1.93; exp028: 1.95).
+(0.83, the same minimum as exp028) and rises to 1.08; `best.pt` = epoch 76 (val policy MSE 1.93 at epochs 76-84; exp028: 1.95).
 
 **Offline evaluation** (best.pt; 108 rollouts from the 36 val episodes = 6 demonstrations × 6 colors):
 
