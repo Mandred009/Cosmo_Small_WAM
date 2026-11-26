@@ -124,6 +124,10 @@ def main():
         train_files = [path for path in files if path.resolve() not in held_out]
         if len(train_files) == len(files):
             parser.error('val_dir must be inside data_dir')
+    elif settings.get('split_like_wam'):
+        # The WAM's split (each folder split by episode, same seed): identical validation episodes.
+        from train_wam import split_files
+        train_files, val_files, _ = split_files({**settings, 'val_fraction': fraction}, seed)
     else:
         train_files, val_files = split_episodes(files, fraction, seed)
     stride = settings.get('frame_stride', 1)

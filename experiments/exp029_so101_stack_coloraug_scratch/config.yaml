@@ -1,0 +1,73 @@
+# exp029: copied from exp028; changed lines are marked "# EXP" (exp029 changes say so).
+vae:
+  model:
+    image_size: 256
+    latent_dim: 32  # EXP: was 64; float16 latents of 3.1M frames fit in RAM (51 GB)
+    depth: 4
+    width: 128  # channels added per level (128, 256, 384, 512)
+    res_blocks: 2  # residual blocks per resolution, in encoder and decoder
+    activation: "relu"
+  train:
+    data_dir: "data/so101_stack_coloraug"  # EXP (exp029): Mandred009/so101_stack_cosmo_wam_coloraug, 31 episodes x 6 color variants
+    camera: "wrist_rgb"  # EXP: wrist camera only
+    val_dir: null  # EXP
+    split_like_wam: true  # EXP (exp029): same held-out source episodes as the WAM (and exp028) in every variant
+    test_tasks: []  # EXP (exp027): none (single scene)
+    val_fraction: 0.2
+    frame_stride: 2  # EXP (exp029): ~74k training frames per epoch
+    lr: 1.0e-4
+    batch_size: 16
+    epochs: 14  # EXP (exp029): ~1M frame updates, as exp027/028
+    beta: 1.0e-6  # KL weight (MSE is a pixel mean, KL a sum over latents)
+    seed: 42
+    output_dir: "runs/exp029_so101_stack_coloraug_scratch/vae"  # EXP
+
+wam:
+  model:
+    d_model: 512
+    heads: 8
+    no_dit_blocks: 10
+    dropout: 0.0
+    in_channels_z: 32  # EXP: = vae.model.latent_dim
+    patch_size: 2
+    seq_len: 64  # frame tokens: (16 / patch_size)^2
+    history_len: 8  # history frames (K)
+    frame_chunk: 8  # future frames and states generated per call (F)
+    action_chunk: 8  # future actions generated per call (A)
+    no_actions: 6  # EXP: SO-101 joints (5) + gripper
+    obs_len: 6  # EXP: SO-101 joint state
+  diffusion:  # linear schedule, v-prediction, DDIM sampling
+    num_timesteps: 1000
+    beta_start: 1.0e-4
+    beta_end: 0.02
+  train:
+    data_dir: "data/so101_stack_coloraug"  # EXP (exp029): one folder per color variant, files named by source episode
+    camera: "wrist_rgb"  # EXP
+    proprio_source: "state"  # EXP: recorded joint state
+    relative_actions: true  # EXP: joint deltas, robust to calibration differences between arms
+    pad_action: [0, 0, 0, 0, 0, 0]  # EXP: hold still (relative actions)
+    instruction_embeddings: "data/so101_stack_coloraug/instruction_embeddings.pt"  # EXP (exp029): 1 instruction
+    test_tasks: []  # EXP (exp027): none (single scene); validation = 20% of episodes
+    val_fraction: 0.2  # held-out episodes of every training task
+    vae_checkpoint: "runs/exp029_so101_stack_coloraug_scratch/vae/best.pt"  # EXP
+    init_checkpoint: null  # fine-tune from this WAM checkpoint
+    output_dir: "runs/exp029_so101_stack_coloraug_scratch/wam"  # EXP
+    latent_cache: "data/latent_cache"  # EXP: encode once (~51 GB), reuse in later runs
+    lr: 1.0e-4
+    weight_decay: 0.01
+    batch_size: 64
+    epochs: 84  # EXP (exp029): ~2.3k steps/epoch, ~190k steps, as exp028
+    max_hours: null  # EXP (exp027)
+    seed: 42
+    ema_decay: 0.9999  # sampling uses the EMA weights
+    history_noise_max: 0.7  # history noise std ~ U(0, max) in training, embedded as conditioning
+    history_dropout: 0.2  # zero each history frame with this probability in training
+    start_padding: true  # K-1 windows per episode before frame 0 (first frame repeated, pad_action)
+    p_world_mode: 0.25  # share of samples with clean actions (world-model mode)
+    p_policy_mode: 0.25  # share of samples with fully noised observations (policy mode)
+    action_loss_weight: 1.0
+    proprio_loss_weight: 1.0
+    sample_steps: 50  # DDIM steps
+    metric_windows: 256  # windows sampled per epoch for metrics; best.pt = lowest val policy action MSE
+    preview_every: 2  # EXP (exp029)
+    save_every: 10  # EXP (exp029)
