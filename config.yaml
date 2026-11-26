@@ -59,6 +59,7 @@ wam:
     val_fraction: 0.2  # held-out episodes of every training task
     vae_checkpoint: "runs/vae/best.pt"
     init_checkpoint: null  # fine-tune from this WAM checkpoint
+    keep_init_stats: false  # fine-tune: normalize with the init checkpoint's statistics instead of this data's
     output_dir: "runs/wam"
     latent_cache: null  # folder for per-episode latents (float16), reused by later runs with the same VAE
     lr: 1.0e-4

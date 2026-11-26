@@ -307,6 +307,10 @@ def main():
              'text_mean': train_text.mean(0), 'instructions': instructions}
     stats['text_scale'] = (train_text - stats['text_mean']).std().clamp_min(1e-6)
     del actions, states
+    init = torch.load(settings['init_checkpoint'], map_location='cpu', weights_only=False) if settings['init_checkpoint'] else None
+    if init and settings.get('keep_init_stats'):
+        # Fine-tune: normalize as the pretrained model did; only the instruction table is this data's.
+        stats = {**init['stats'], 'instructions': instructions}
     text_table = {p: (e - stats['text_mean']) / stats['text_scale'] for p, e in instructions.items()}
     pad_action = (torch.tensor(settings['pad_action'], dtype=torch.float32) - stats['action_mean']) / stats['action_std']
     for data in datasets:
@@ -325,7 +329,6 @@ def main():
           f'windows: {len(train_data)}/{len(val_data)}/{len(test_data) if test_data else 0}', flush=True)
 
     model = WAMDiT.from_config(model_config).to(device)
-    init = torch.load(settings['init_checkpoint'], map_location=device, weights_only=False) if settings['init_checkpoint'] else None
     if init:  # fine-tune: raw weights train, the EMA continues from the checkpoint's sampling weights
         model.load_state_dict(init['raw_model_state_dict'] or init['model_state_dict'])
         print(f"Initialized from {settings['init_checkpoint']} (epoch {init['epoch']})", flush=True)
