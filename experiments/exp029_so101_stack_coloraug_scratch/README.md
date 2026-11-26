@@ -1,6 +1,6 @@
 # exp029: VAE + WAM from scratch on the color-augmented stacking dataset
 
-**Status:** running
+**Status:** done (recoloring does not reduce overfitting)
 **Date:** 2026-11-25
 **Builds on:** exp028 (same 31 teleoperated demonstrations, same validation episodes)
 
@@ -42,8 +42,35 @@ C=experiments/exp029_so101_stack_coloraug_scratch/config.yaml
 
 ## Results
 
-Pending.
+**VAE** (14 epochs): val MSE **0.00048** (exp028: 0.00051).
+
+**WAM** (84 epochs, ~190k steps): the same overfitting as exp028. Val loss is lowest at epoch ~18
+(0.83, the same minimum as exp028) and rises to 1.08; `best.pt` = epoch 82 (val policy MSE 1.93; exp028: 1.95).
+
+**Offline evaluation** (best.pt; 108 rollouts from the 36 val episodes = 6 demonstrations × 6 colors):
+
+| step | pixel MSE WAM | copy last | exp028 WAM | state MSE WAM | keep start state |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.0017 | 0.0016 | 0.0019 | 0.31 | 0.46 |
+| 10 | 0.0074 | 0.0102 | 0.0083 | 1.00 | 30.3 |
+| 30 | 0.0103 | 0.0252 | 0.0108 | 2.78 | 220 |
+
+| policy (raw) | first action MSE | chunk MSE |
+| --- | ---: | ---: |
+| policy mode | 0.411 | 1.972 |
+| joint mode | 0.407 | 2.001 |
+| repeat last action | 0.458 | 4.076 |
+
+Rollouts keep the second cube a few steps longer than exp028 but it still fades by ~step 20.
+
+**Diagnosis: memorization.** Policy chunk MSE of exp028 on 6 training vs 6 validation demonstrations
+(raw units; repeat-last in brackets): train **0.07** (3.7), val **1.97** (4.2). exp027 (395 demos):
+train 0.07 (2.2), val 0.07 (1.8). The models reproduce training demonstrations as precisely as exp027
+but do not generalize to new ones.
 
 ## Conclusion and next steps
 
-Pending.
+Recoloring the cubes does not help: policy and world model are within noise of exp028. The
+augmentation changes appearance only, while the overfitting is in behavior: with 25 trajectories the
+model memorizes them, and recolored copies add no new trajectories. More real demonstrations (exp027
+generalized with ~400), or pretraining (exp030), are the levers.
