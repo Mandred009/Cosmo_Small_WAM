@@ -14,8 +14,8 @@ Needs a LeRobot environment (pip install lerobot; Python >= 3.12) with this repo
 the path. The model is a Hugging Face repo, a folder with wam.pt + vae.pt (export_model.py)
 or a train_wam.py run folder.
 
-    python run_so101.py Mandred009/cosmo-wam-so101-cubes --port /dev/ttyACM0 --camera 0 \\
-        --robot-id my_follower --task "Pick up the cube and place it in the tray"
+    python run_so101.py <hub repo or folder> --port /dev/ttyACM0 --camera 0 \\
+        --robot-id my_follower --task "Pick up one cube and stack it on top of the other cube"
 
 Safety: start with --dry-run (the arm holds still; checks camera, dreams and timing), keep
 a hand on the power switch, and keep --max-relative-target. On exit LeRobot disables
