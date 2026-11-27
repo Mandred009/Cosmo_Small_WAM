@@ -1,6 +1,6 @@
 # exp027: VAE + WAM from scratch on one real wrist-camera scene (HRL-Group stacking data)
 
-**Status:** done (sharp, accurate rollouts and a strong policy on one real wrist scene)
+**Status:** done. **Correction (2026-11-27): validation leaked; see below.**
 **Date:** 2026-11-23
 **Builds on:** exp026 recipe (SO-101 settings), trained from scratch
 
@@ -44,6 +44,16 @@ C=experiments/exp027_hrl_stack_scratch/config.yaml
 .venv/bin/python train_wam.py --config $C 2>&1 | tee runs/exp027_hrl_stack_scratch/wam.log
 .venv/bin/python eval_wam.py runs/exp027_hrl_stack_scratch
 ```
+
+## Correction (found in exp031/exp032)
+
+The dataset is 100 teleoperated demonstrations × 5 cube-color variants (\`source_episode_groups.json\`:
+stack, stack_colors_a/b/c, stack_all_green; identical actions per source demonstration). The random
+episode split put a copy of every validation demonstration's trajectory in training (100 of 100). The
+policy and rollout numbers below therefore measure reproducing seen trajectories in another color,
+not generalization to new demonstrations; the "27× better than repeat-last" policy claim is not valid.
+On genuinely held-out demonstrations of a similar task (exp028-032) the policy is ~2× better than
+repeat-last. A clean rerun would split by source demonstration (as exp029 does).
 
 ## Results
 
