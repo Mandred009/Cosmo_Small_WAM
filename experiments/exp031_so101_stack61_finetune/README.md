@@ -60,6 +60,18 @@ Policy on fixed demonstration subsets (original colors, 1,024 windows each, raw 
 "old val" = exp028-030's 6 held-out demonstrations (never trained on by any run); "new val" = 6 held-out
 new-batch demonstrations (exp030 saw no new-batch demonstrations at all, exp031/032 saw 24 others).
 
+## Robot test (2026-11-27, user)
+
+**First real closed-loop success:** on the SO-101 (`run_so101.py`, joint mode, 10 DDIM steps,
+replan every 4) this model picked up and placed at least 3 cubes. exp032 (same demonstrations +
+recolored copies) failed to grasp in the same session.
+
+Offline the two are nearly identical even at the grasp (12 held-out demonstrations, real colors,
+chunk MSE in windows where the gripper closes: gripper 4.83 vs 5.02, arm joints ~5% lower). The
+robot difference most likely comes from closed-loop compounding of small biases at the grasp, and
+from recoloring: exp032 saw real-colored close-ups 6× less often, and mask artifacts are largest when
+the cube fills the wrist view. Number of trials not yet recorded.
+
 ## Conclusion and next steps
 
 Doubling the real demonstrations helps the next action (old val 0.31 -> 0.25) but not the 8-action
