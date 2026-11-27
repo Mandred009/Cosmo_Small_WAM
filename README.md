@@ -29,18 +29,18 @@ and a chunk of future actions. The same network works as:
 | World model, imagined 100-step rollouts vs the simulator | mean pixel error 0.002-0.006; beats copying the last frame |
 | Held-out tasks (unseen instructions) | 0%: skills transfer, new instructions do not |
 
-**Real SO-101 arm, wrist camera only**, one scene with two cube tasks (500 demonstrations),
-offline on held-out episodes:
+**Real SO-101 arm, wrist camera only.** Pretrained on 236 public SO-100/101 wrist-camera
+datasets (12.6k episodes), then fine-tuned on 61 teleoperated cube-stacking demonstrations of
+one scene (plus cube-recolored copies). Offline, on held-out demonstrations never trained on:
 
 | | Result |
 | --- | --- |
-| World model, 30-step imagined rollouts | sharp; pixel error 4× below copying the last frame at 10 steps, 3.7× at 30 |
-| Robot state, rolled out from own predictions | ~100× more accurate than holding still |
-| Policy, 8-action chunks | 27× more accurate than repeating the last action |
+| Robot state, rolled out 30 steps from own predictions | ~150× more accurate than holding still |
+| World model, imagined rollouts | pixel error 2.4× below copying the last frame at 30 steps; scene layout kept ~20 steps, somewhat blurred |
+| Policy, 8-action chunks | ~2× more accurate than repeating the last action; training demonstrations are fit far better than new ones, so more demonstrations are needed |
 
-Pretraining on 236 public SO-100/101 wrist-camera datasets (12.6k episodes) learns the arm
-dynamics and transfers state prediction to unseen datasets, but frames across that many
-different scenes stay blurry at this model size. Fine-tuning on one setup is the intended use.
+Pretraining alone learns the arm dynamics and transfers state prediction to unseen datasets,
+but frames across that many different scenes stay blurry at this model size.
 
 **What this is and isn't.** The architecture combines known ideas (DiT with adaLN-Zero,
 latent diffusion, GameNGen-style noisy history, UWM-style separate timesteps for frames and
@@ -138,19 +138,22 @@ HF_HUB_OFFLINE=1 .venv/bin/python embed_instructions.py data/my_robot
 ```
 
 Use the same settings with `data_dir: data/my_robot` and `test_tasks: []` (validation is a
-random 20% of episodes). With ~500 demonstrations of one setup, VAE and WAM trained from
-scratch give the real-robot results above (VAE ~4 h, WAM ~17 h on an RTX 3090). To start
-from a pretrained WAM instead, set `init_checkpoint`.
+random 20% of episodes). The real-robot results above come from fine-tuning the community-pretrained
+WAM: set `init_checkpoint` to it, `keep_init_stats: true` (normalize as the pretrained model did)
+and `vae_checkpoint` to its VAE (~8 h on an RTX 3090 for 61 demonstrations). If your dataset holds
+augmented copies of the same demonstrations, put each copy set in its own folder with files named
+by source episode: every folder is split with the same seed, so no copy of a validation
+demonstration lands in training (`split_like_wam: true` does the same for the VAE).
 
-## Pretrained model and real robot
+## Real robot
 
-[`Mandred009/cosmo-wam-so101-cubes`](https://huggingface.co/Mandred009/cosmo-wam-so101-cubes)
-is the SO-101 wrist-camera model from the results above (two cube tasks, one scene). Run it,
-or your own export, on an arm in a LeRobot environment (`pip install lerobot`, Python ≥ 3.12):
+Export a trained run (`export_model.py <run> <folder>`, optionally upload the folder to the
+Hugging Face Hub) and run it on an arm in a LeRobot environment (`pip install lerobot`,
+Python ≥ 3.12):
 
 ```bash
-python run_so101.py Mandred009/cosmo-wam-so101-cubes --port /dev/ttyACM0 --camera 0 \
-    --robot-id my_follower --task "Pick up the cube and place it in the tray" --dry-run
+python run_so101.py <folder or hub repo> --port /dev/ttyACM0 --camera 0 \
+    --robot-id my_follower --task "<instruction>" --dry-run
 ```
 
 A window shows the live wrist view next to the frames the model expects, and each run is
