@@ -88,16 +88,16 @@ class WAMDiT(nn.Module):
     same network acts as a world model (actions clean, t_act=0), a policy (observations
     fully noised) or a joint generator (shared timestep). Tokens: 64 frame patches (the F
     noisy frames and the encoded history stacked as channels), A action tokens, F state tokens.
+    With condition_tokens, the instruction, current state and K-1 past actions are extra tokens
+    (in-context) instead of being summed into the adaLN conditioning with the timesteps.
     """
     def __init__(self, d_model:int, heads:int, seq_len:int, dropout:float, no_dit_blocks:int, in_channels_z:int,
                  patch_size:int, no_actions:int, obs_len:int, history_len:int, text_dim:int,
-                 action_chunk:int=8, frame_chunk:int=1, history_noise:bool=True):
+                 action_chunk:int=8, frame_chunk:int=1, history_noise:bool=True, condition_tokens:bool=False):
         super().__init__()
         self.pe = PositionEncoding(d_model, seq_len)
         self.time_embedding = SinusoidalTimeEmbedding(d_model)         # observation timestep
         self.action_time_embedding = SinusoidalTimeEmbedding(d_model)  # action timestep
-        # Task: projection of a frozen language-model embedding of the instruction.
-        self.text_projection = nn.Sequential(nn.Linear(text_dim, d_model), nn.SiLU(), nn.Linear(d_model, d_model))
         self.frame_chunk, self.action_chunk = frame_chunk, action_chunk
         self.history_encoder = HistoryEncoder(history_len, in_channels_z)  # K frames -> one C-channel map
         self.patch_embedding = PatchEmbedding((frame_chunk + 1) * in_channels_z, d_model, patch_size)
@@ -112,10 +112,19 @@ class WAMDiT(nn.Module):
         self.action_out = nn.Linear(d_model, no_actions)
         self.proprio_out = nn.Linear(d_model, obs_len)
 
-        # The K-1 past actions (between history frames) and the current state condition the blocks.
-        self.past_action_encoder = nn.Sequential(
-            nn.Linear(max(1, history_len - 1) * no_actions, d_model), nn.SiLU(), nn.Linear(d_model, d_model))
-        self.proprio_encoder = nn.Sequential(nn.Linear(obs_len, d_model), nn.SiLU(), nn.Linear(d_model, d_model))
+        self.condition_tokens = condition_tokens
+        if condition_tokens:  # one token each for the instruction, the current state and every past action
+            self.text_token = nn.Linear(text_dim, d_model)
+            self.proprio_token = nn.Linear(obs_len, d_model)
+            self.past_action_token = nn.Linear(no_actions, d_model)
+            self.condition_pos = nn.Parameter(torch.randn(1, 1 + history_len, d_model) * 0.02)
+        else:  # summed into the adaLN conditioning
+            # Task: projection of a frozen language-model embedding of the instruction.
+            self.text_projection = nn.Sequential(nn.Linear(text_dim, d_model), nn.SiLU(), nn.Linear(d_model, d_model))
+            # The K-1 past actions (between history frames) and the current state condition the blocks.
+            self.past_action_encoder = nn.Sequential(
+                nn.Linear(max(1, history_len - 1) * no_actions, d_model), nn.SiLU(), nn.Linear(d_model, d_model))
+            self.proprio_encoder = nn.Sequential(nn.Linear(obs_len, d_model), nn.SiLU(), nn.Linear(d_model, d_model))
         # Noise level added to the history in training (augmentation), embedded like a timestep.
         self.history_noise_embedding = SinusoidalTimeEmbedding(d_model) if history_noise else None
 
@@ -137,8 +146,13 @@ class WAMDiT(nn.Module):
         n_frame = frame_tokens.shape[1]
         x = torch.cat([frame_tokens, action_tokens, state_tokens], dim=1)
 
-        cond = (self.time_embedding(t_obs) + self.action_time_embedding(t_act) + self.text_projection(l)
-                + self.past_action_encoder(a_past.flatten(1)) + self.proprio_encoder(o))
+        cond = self.time_embedding(t_obs) + self.action_time_embedding(t_act)
+        if self.condition_tokens:
+            context = torch.cat([self.text_token(l)[:, None], self.proprio_token(o)[:, None],
+                                 self.past_action_token(a_past)], dim=1) + self.condition_pos
+            x = torch.cat([x, context], dim=1)
+        else:
+            cond = cond + self.text_projection(l) + self.past_action_encoder(a_past.flatten(1)) + self.proprio_encoder(o)
         if self.history_noise_embedding is not None:
             level = hn if hn is not None else torch.zeros(B, device=z.device)
             cond = cond + self.history_noise_embedding(level * 1000)
@@ -151,7 +165,7 @@ class WAMDiT(nn.Module):
         # Patch tokens back to the latent grid [B, F*C, H, W].
         out = out.reshape(B, H // p, W // p, p, p, C).permute(0, 5, 1, 3, 2, 4).reshape(B, C, H, W)
         actions = self.action_out(x[:, n_frame:n_frame + self.action_chunk])
-        states = self.proprio_out(x[:, -self.frame_chunk:])
+        states = self.proprio_out(x[:, n_frame + self.action_chunk:n_frame + self.action_chunk + self.frame_chunk])
         return out, actions, states
 
 

@@ -38,6 +38,7 @@ wam:
     history_len: 8  # history frames (K)
     frame_chunk: 8  # future frames and states generated per call (F)
     action_chunk: 8  # future actions generated per call (A)
+    condition_tokens: false  # true: instruction, state and past actions as tokens (timesteps stay in adaLN)
     no_actions: 7  # LIBERO: 6-D end-effector delta + gripper; SO-101: 6 joints
     obs_len: 7  # LIBERO eef_pose: position, axis-angle, gripper width; SO-101 state: 6
   diffusion:  # linear schedule, v-prediction, DDIM sampling
