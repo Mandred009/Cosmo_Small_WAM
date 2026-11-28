@@ -72,6 +72,12 @@ robot difference most likely comes from closed-loop compounding of small biases 
 from recoloring: exp032 saw real-colored close-ups 6× less often, and mask artifacts are largest when
 the cube fills the wrist view. Number of trials not yet recorded.
 
+**With temporal ensembling** (ACT-style: overlapping chunks averaged per executed step; run by the
+user with their own inference changes, not yet in `run_so101.py`), this model **stacks the cubes
+properly**. Averaging consecutive chunks smooths the chunk-to-chunk inconsistency (approach point,
+gripper timing) that compounds at the grasp. Relative actions average consistently: every chunk's
+action for a step is relative to the state measured right before that step.
+
 ## Conclusion and next steps
 
 Doubling the real demonstrations helps the next action (old val 0.31 -> 0.25) but not the 8-action
