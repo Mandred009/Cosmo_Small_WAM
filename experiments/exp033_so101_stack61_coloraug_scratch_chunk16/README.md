@@ -1,6 +1,6 @@
 # exp033: VAE + WAM from scratch on the final augmented stacking data, 16-action chunks
 
-**Status:** running
+**Status:** done (best world model on SO-101 so far, weakest policy)
 **Date:** 2026-11-27
 **Builds on:** exp029 (from scratch, augmented, 31 demonstrations, A=8), exp032 (fine-tuned, same data, A=8)
 
@@ -38,8 +38,36 @@ C=experiments/exp033_so101_stack61_coloraug_scratch_chunk16/config.yaml
 
 ## Results
 
-Pending.
+**VAE** (14 epochs): val MSE 0.00048 (exp029: 0.00048).
+
+**WAM** (44 epochs, ~190k steps): val loss lowest at epoch ~10 (0.84), rising after (overfitting, as
+exp028/029). `best.pt` = epoch 44 (sampled val policy MSE 2.76 over 16-action chunks).
+
+**Offline evaluation** (best.pt, 216 rollouts from the 72 val episodes = 12 held-out demos × 6 colors):
+
+| step | pixel MSE WAM | copy last | exp032 (fine-tuned) | state MSE WAM | exp032 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | **0.0014** | 0.0015 | 0.0026 | **0.26** | 0.38 |
+| 10 | **0.0054** | 0.0095 | 0.0059 | **0.90** | 1.21 |
+| 30 | **0.0087** | 0.0236 | 0.0100 | **2.63** | 3.29 |
+
+Policy on the fixed held-out subsets (original colors; first 8 of the 16 actions, for comparison with A=8):
+
+| model | old val 6: first / chunk-8 | new val 6: first / chunk-8 | old train 6: chunk-8 |
+| --- | ---: | ---: | ---: |
+| repeat last action | 0.466 / 3.998 | 0.626 / 5.957 | 3.277 |
+| exp031 (fine-tuned, real demos, A=8) | **0.252 / 1.881** | **0.251 / 2.207** | 0.109 |
+| exp033 (from scratch, recolored, A=16) | 0.457 / 2.074 | 0.494 / 2.570 | 0.091 |
+
+Rollout example: sharp frames (own VAE), the second cube kept longer than in any earlier run; it
+fades by ~step 30.
 
 ## Conclusion and next steps
 
-Pending.
+From scratch on the full augmented data gives the **best world model** on SO-101 so far: sharpest
+frames (own VAE), lowest pixel and state error at every horizon. But the **policy is the weakest**: the
+next action is no better than repeating the last one (0.46 vs 0.47), and the first 8 actions are
+worse than exp031's. Two changes at once (from scratch + recoloring, and A=16), so the policy loss
+cannot be attributed to the chunk length; from scratch and recoloring were already the weaker
+choices for the policy (exp028/029, exp032 on the robot). The 16-action chunk itself would need
+testing on the exp031 recipe (fine-tuned, real demos only). Not a candidate for the robot test.
