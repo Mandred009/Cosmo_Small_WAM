@@ -8,7 +8,8 @@ actions alone and imagines their frames in a second, world-model pass. With 10 D
 offline replays of held-out episodes. The first --replan actions run at the data rate (15 Hz). Actions are relative joint targets,
 as in training: each is added to the joint state measured right before it is sent.
 The window shows the live view (left) and the frame the model predicted for the same step
-(right); press q to stop. Every run is saved as a side-by-side MP4 in --out.
+(right). Press q in the window or Ctrl+C in the terminal to stop. Every run is saved as a
+side-by-side MP4 in --out.
 
 Needs a LeRobot environment (pip install lerobot; Python >= 3.12) with this repository on
 the path. The model is a Hugging Face repo, a folder with wam.pt + vae.pt (export_model.py)
@@ -23,7 +24,9 @@ torque, so the arm goes limp unless --keep-torque is given.
 """
 
 import argparse
+import math
 import time
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 
@@ -68,6 +71,20 @@ def to_frame(image, size):
     return np.asarray(image.crop((left, top, left + side, top + side)).resize((size, size), Image.BILINEAR))
 
 
+def ensemble_actions(chunks, start_step, count, coeff):
+    """Average the relative actions predicted for each control step, oldest first."""
+    averaged = []
+    for step in range(start_step, start_step + count):
+        predictions = [actions[step - start] for start, actions in chunks if start <= step < start + len(actions)]
+        # Anchor the largest weight at 1 so the normalization is stable for either sign.
+        ranks = range(len(predictions))
+        if coeff < 0:
+            ranks = ranks[::-1]
+        weights = [math.exp(-abs(coeff) * rank) for rank in ranks]
+        averaged.append(np.average(predictions, axis=0, weights=weights))
+    return np.asarray(averaged, dtype=chunks[-1][1].dtype)
+
+
 @torch.no_grad()
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -78,10 +95,12 @@ def main():
     parser.add_argument('--task', help='instruction (default: the first one the model was trained on)')
     parser.add_argument('--mode', choices=['joint', 'policy'], default='joint')
     parser.add_argument('--replan', type=int, default=4, help='actions executed per sampled chunk')
+    parser.add_argument('--temporal-ensemble-coeff', type=float,
+                        help='average overlapping actions (0: equal, positive: older, negative: newer)')
     parser.add_argument('--sample-steps', type=int, default=10, help='DDIM steps (training previews use 50)')
     parser.add_argument('--hz', type=float, default=15, help='control rate (the training data rate)')
-    parser.add_argument('--max-steps', type=int, default=900, help='60 s at 15 Hz')
-    parser.add_argument('--max-relative-target', type=float, default=20,
+    parser.add_argument('--max-steps', type=int, help='optional rollout step limit (default: run until stopped)')
+    parser.add_argument('--max-relative-target', type=float, default=20.0,
                         help='per-command joint step limit (training targets reach ~19 from the state)')
     parser.add_argument('--dry-run', action='store_true', help='plan and dream, but hold the arm still')
     parser.add_argument('--keep-torque', action='store_true', help='keep torque on after exit')
@@ -90,6 +109,9 @@ def main():
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     args = parser.parse_args()
+    coeff = args.temporal_ensemble_coeff
+    if coeff is not None and not math.isfinite(coeff):
+        parser.error('--temporal-ensemble-coeff must be finite')
     from lerobot.cameras.opencv.configuration_opencv import OpenCVCameraConfig
     from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
 
@@ -132,7 +154,7 @@ def main():
 
     camera = int(args.camera) if args.camera.isdigit() else args.camera
     robot = SO101Follower(SO101FollowerConfig(
-        port=args.port, id=args.robot_id, max_relative_target=args.max_relative_target,
+        port=args.port, id=args.robot_id, max_relative_target=args.max_relative_target, use_degrees=True,
         disable_torque_on_disconnect=not args.keep_torque,
         cameras={'wrist': OpenCVCameraConfig(index_or_path=camera, fps=30, width=640, height=480)}))
     robot.connect()
@@ -147,15 +169,27 @@ def main():
     writer = cv2.VideoWriter(str(video_path), cv2.VideoWriter_fourcc(*'mp4v'), args.hz, (2 * size, size))
     frame, state = observe()
     frames, past = [frame] * K, [pad] * (K - 1)  # start padding, as in training
+    action_chunks = deque()
+    dream_label = 'dream' if coeff is None else 'dream (latest plan)'
+    ensemble_description = '' if coeff is None else f' | temporal ensemble coefficient {coeff:g}'
     print(f'"{prompt}" | {args.mode} mode, {steps} DDIM steps, replan every {args.replan}'
-          f'{" | DRY RUN: arm holds still" if args.dry_run else ""} | press q in the window to stop', flush=True)
+          f'{ensemble_description}{" | DRY RUN: arm holds still" if args.dry_run else ""}'
+          ' | press q in the window or Ctrl+C in the terminal to stop', flush=True)
     step, period = 0, 1 / args.hz
     try:
-        while step < args.max_steps:
+        while args.max_steps is None or step < args.max_steps:
             start = time.perf_counter()
             deltas, dream = plan(frames, past, state)
             planning = time.perf_counter() - start
-            for k in range(args.replan):
+            actions_to_execute = args.replan
+            if args.max_steps is not None:
+                actions_to_execute = min(actions_to_execute, args.max_steps - step)
+            if coeff is not None:
+                while action_chunks and action_chunks[0][0] + len(action_chunks[0][1]) <= step:
+                    action_chunks.popleft()
+                action_chunks.append((step, deltas))
+                deltas = ensemble_actions(action_chunks, step, actions_to_execute, coeff)
+            for k in range(actions_to_execute):
                 start = time.perf_counter()
                 if args.dry_run:
                     executed = pad  # nothing sent
@@ -172,13 +206,14 @@ def main():
                 step += 1
                 if not args.no_window:
                     view = cv2.resize(view, None, fx=2, fy=2, interpolation=cv2.INTER_LINEAR)
-                    for x, text in ((10, 'live'), (2 * size + 10, 'dream')):
+                    for x, text in ((10, 'live'), (2 * size + 10, dream_label)):
                         cv2.putText(view, text, (x, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 255, 255), 2)
                     cv2.imshow('Cosmo WAM: live | dream', view)
                     if cv2.waitKey(1) & 0xFF == ord('q'):
                         raise KeyboardInterrupt
             if step % (10 * args.replan) == 0:
-                print(f'step {step}: planning {planning * 1000:.0f} ms', flush=True)
+                print(f'step {step}: planning {planning * 1000:.0f} ms, '
+                      f'largest planned joint step {np.abs(deltas[:actions_to_execute]).max():.1f}', flush=True)
     except KeyboardInterrupt:
         print('Stopped')
     finally:

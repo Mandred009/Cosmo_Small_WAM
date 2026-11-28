@@ -78,6 +78,11 @@ properly**. Averaging consecutive chunks smooths the chunk-to-chunk inconsistenc
 gripper timing) that compounds at the grasp. Relative actions average consistently: every chunk's
 action for a step is relative to the state measured right before that step.
 
+Recorded settings: `run_so101.py --temporal-ensemble-coeff 0.01 --replan 4` (joint mode, 10 DDIM
+steps): **2 of 3 stacking attempts succeed**. With replan 4 and 8-action chunks each step averages at
+most 2 predictions (weights ~1.00 / 0.99), i.e. two consecutive plans. More overlap (`--replan 2`,
+~110 ms planning per 133 ms of motion at 15 Hz) is the next setting to try.
+
 ## Conclusion and next steps
 
 Doubling the real demonstrations helps the next action (old val 0.31 -> 0.25) but not the 8-action
