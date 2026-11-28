@@ -62,6 +62,15 @@ Policy on the fixed held-out subsets (original colors; first 8 of the 16 actions
 Rollout example: sharp frames (own VAE), the second cube kept longer than in any earlier run; it
 fades by ~step 30.
 
+## Robot test (2026-11-28, user)
+
+Much worse than exp031 on the real robot, **including the dreamed frames**, despite the best offline
+world model. Likely: the held-out demos come from the same recording sessions (same lighting,
+exposure, layout), so a VAE and WAM trained from scratch on one setup look sharp offline but are
+fragile to test-day conditions; the community-pretrained VAE (12.6k episodes, hundreds of setups) is
+robust. The weak policy also drives the arm into unusual states, where the dream breaks down.
+To confirm: VAE reconstruction of live frames from the robot MP4s, this VAE vs the community one.
+
 ## Conclusion and next steps
 
 From scratch on the full augmented data gives the **best world model** on SO-101 so far: sharpest
