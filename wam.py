@@ -23,6 +23,10 @@ Architecture (a DiT with adaLN-Zero conditioning):
                   sub-layer's scale, shift and gate (adaLN-Zero)
     heads         frame tokens -> latent grid, action tokens -> actions, state tokens -> states
 
+Optional observation inputs (off by default; both start as a no-op when fine-tuning):
+    current_frame  the latest history frame, uncompressed, as extra patch-embedding channels
+    dino_dim       DINOv2 features of the current frame (dino.py), projected and added to the frame tokens
+
 Module and parameter names are kept stable so that existing checkpoints load.
 """
 
@@ -138,13 +142,16 @@ class WAMDiT(nn.Module):
     """The world-action model; see the module docstring for the design."""
     def __init__(self, d_model: int, heads: int, seq_len: int, dropout: float, no_dit_blocks: int, in_channels_z: int,
                  patch_size: int, no_actions: int, obs_len: int, history_len: int, text_dim: int,
-                 action_chunk: int = 8, frame_chunk: int = 1, history_noise: bool = True):
+                 action_chunk: int = 8, frame_chunk: int = 1, history_noise: bool = True,
+                 current_frame: bool = False, dino_dim: int = 0):
         super().__init__()
-        self.frame_chunk, self.action_chunk = frame_chunk, action_chunk
+        self.frame_chunk, self.action_chunk, self.current_frame = frame_chunk, action_chunk, current_frame
 
-        # Tokens. Frame patches see the F noisy future frames and the encoded history as channels.
+        # Tokens. Frame patches see the F noisy future frames and the encoded history as channels
+        # (plus, optionally, the latest frame uncompressed).
         self.history_encoder = HistoryEncoder(history_len, in_channels_z)
-        self.patch_embedding = PatchEmbedding((frame_chunk + 1) * in_channels_z, d_model, patch_size)
+        in_channels = (frame_chunk + 1 + int(current_frame)) * in_channels_z
+        self.patch_embedding = PatchEmbedding(in_channels, d_model, patch_size)
         self.pe = PositionEncoding(d_model, seq_len)
         self.action_in = nn.Linear(no_actions, d_model)
         self.action_pos = nn.Parameter(torch.randn(1, action_chunk, d_model) * 0.02)
@@ -161,6 +168,12 @@ class WAMDiT(nn.Module):
             nn.Linear(max(1, history_len - 1) * no_actions, d_model), nn.SiLU(), nn.Linear(d_model, d_model))
         self.proprio_encoder = nn.Sequential(nn.Linear(obs_len, d_model), nn.SiLU(), nn.Linear(d_model, d_model))
         self.history_noise_embedding = SinusoidalTimeEmbedding(d_model) if history_noise else None
+        # Optional DINOv2 features of the current frame, added per frame token (zero-initialized).
+        self.dino_projection = None
+        if dino_dim:
+            self.dino_projection = nn.Sequential(nn.LayerNorm(dino_dim), nn.Linear(dino_dim, d_model))
+            nn.init.zeros_(self.dino_projection[1].weight)
+            nn.init.zeros_(self.dino_projection[1].bias)
 
         # Transformer and output heads.
         self.Dit_backbone = nn.ModuleList([DiT_Block(d_model, heads, dropout) for _ in range(no_dit_blocks)])
@@ -175,7 +188,8 @@ class WAMDiT(nn.Module):
         names = inspect.signature(cls.__init__).parameters
         return cls(**{key: value for key, value in config.items() if key in names})
 
-    def forward(self, frames, actions, next_states, t_obs, t_act, text, history, past_actions, state, history_noise=None):
+    def forward(self, frames, actions, next_states, t_obs, t_act, text, history, past_actions, state, history_noise=None,
+                dino=None):
         """One denoising step: the v-prediction for each noisy input.
 
         frames        noisy next F frame latents, stacked as channels    [B, F*C, H, W]
@@ -187,12 +201,16 @@ class WAMDiT(nn.Module):
         past_actions  the K-1 actions between the history frames          [B, K-1, act]
         state         current robot state                                 [B, obs]
         history_noise noise level added to the history in training        [B] (None: 0)
+        dino          DINOv2 features of the current frame (if dino_dim)   [B, frame tokens, dino_dim]
         Returns (frames, actions, next_states) v-predictions, shaped like the inputs.
         """
         B, FC, H, W = frames.shape
         p = self.patch_embedding.proj.kernel_size[0]
 
-        frame_tokens = self.pe(self.patch_embedding(torch.cat([frames, self.history_encoder(history)], dim=1)))
+        inputs = [frames, self.history_encoder(history)] + ([history[:, -1]] if self.current_frame else [])
+        frame_tokens = self.pe(self.patch_embedding(torch.cat(inputs, dim=1)))
+        if self.dino_projection is not None:
+            frame_tokens = frame_tokens + self.dino_projection(dino.float())
         action_tokens = self.action_in(actions) + self.action_pos
         state_tokens = self.proprio_in(next_states) + self.proprio_pos
         x = torch.cat([frame_tokens, action_tokens, state_tokens], dim=1)
@@ -232,7 +250,7 @@ def ddim_step(x_t, v, alpha_bar, alpha_bar_prev):
 
 @torch.no_grad()
 def wam_sample(model, frame_shape, action_shape, proprio_dim, alpha_bars, steps, mode, text, history,
-               past_actions, state, history_noise=None, actions=None, generator=None):
+               past_actions, state, history_noise=None, actions=None, generator=None, dino=None):
     """Generate with deterministic DDIM (`steps` evenly spaced timesteps).
 
     mode 'world':  `actions` are given (clean); returns (frames, None, next_states)
@@ -256,7 +274,7 @@ def wam_sample(model, frame_shape, action_shape, proprio_dim, alpha_bars, steps,
         t_obs = t_max if mode == 'policy' else t_batch
         t_act = t_clean if mode == 'world' else t_batch
         v_frames, v_actions, v_states = model(frames, acts, next_states, t_obs, t_act, text, history,
-                                              past_actions, state, history_noise)
+                                              past_actions, state, history_noise, dino)
         ab = alpha_bars[t]
         ab_prev = alpha_bars[timesteps[i + 1]] if i + 1 < steps else torch.ones((), device=device)
         if mode != 'policy':

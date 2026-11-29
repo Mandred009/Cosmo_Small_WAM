@@ -32,6 +32,7 @@ from torch.utils.data import DataLoader, Dataset
 from torch.utils.tensorboard import SummaryWriter
 from PIL import Image
 
+from dino import DinoEncoder
 from utils import count_params, get_config, quat2axisangle, split_episodes, write_run_info
 from vae_model import build_vae
 from wam import WAMDiT, wam_sample
@@ -58,20 +59,20 @@ def split_files(settings, seed):
     return train, val, test
 
 
-def latent_cache_path(path, settings):
-    """Where an episode's latents are cached for the configured VAE (or None: no cache)."""
+def latent_cache_path(path, settings, encoder=None):
+    """Where an episode's latents (or, with an encoder name, DINO features) are cached; None: no cache."""
     if not settings.get('latent_cache'):
         return None
-    vae_id = hashlib.sha1(str(Path(settings['vae_checkpoint']).resolve()).encode()).hexdigest()[:10]
+    key = encoder.replace('/', '__') if encoder else str(Path(settings['vae_checkpoint']).resolve())
     relative = Path(path).resolve().relative_to(Path(settings['data_dir']).resolve())
-    return Path(settings['latent_cache']) / vae_id / relative.with_suffix('.npy')
+    return Path(settings['latent_cache']) / hashlib.sha1(key.encode()).hexdigest()[:10] / relative.with_suffix('.npy')
 
 
-def read_episode(path, settings):
-    """An episode's arrays; frames only if its latents are not cached yet."""
-    cache = latent_cache_path(path, settings)
+def read_episode(path, settings, dino_name=None):
+    """An episode's arrays; frames only if its latents (or DINO features) are not cached yet."""
+    caches = [latent_cache_path(path, settings)] + ([latent_cache_path(path, settings, dino_name)] if dino_name else [])
     with np.load(path, allow_pickle=False) as data:
-        frames = None if cache is not None and cache.exists() else data[settings['camera']]
+        frames = None if all(c is not None and c.exists() for c in caches) else data[settings['camera']]
         actions = torch.from_numpy(data['actions'].copy()).float()
         if settings['proprio_source'] == 'state':  # recorded state as is (LeRobot: joints + gripper)
             proprio = data['state']
@@ -90,21 +91,22 @@ def read_episode(path, settings):
 
 
 @torch.no_grad()
-def encode_episode(raw, path, settings, vae, device):
-    """Replace an episode's frames by VAE mean latents (float16), reading/writing the cache."""
-    cache = latent_cache_path(path, settings)
+def encode_episode(raw, path, settings, vae, device, dino=None):
+    """Replace an episode's frames by VAE mean latents (float16) and, with a DINO encoder, add its
+    features of every frame; both read from / written to the cache."""
     frames = raw.pop('frames')
-    if frames is None:
-        raw['z'] = torch.from_numpy(np.load(cache))
-        return raw
-    latents = []
-    for start in range(0, len(frames), 64):
-        images = torch.from_numpy(frames[start:start + 64].copy()).permute(0, 3, 1, 2).float().to(device) / 255
-        latents.append(vae.encoder(images)[0].half().cpu())  # the mean: deterministic
-    raw['z'] = torch.cat(latents)
-    if cache is not None:
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        np.save(cache, raw['z'].numpy())
+    encoders = [('z', latent_cache_path(path, settings),
+                 lambda x: vae.encoder(torch.from_numpy(x.copy()).permute(0, 3, 1, 2).float().to(device) / 255)[0].half().cpu())]
+    if dino is not None:
+        encoders.append(('dino', latent_cache_path(path, settings, dino.name), dino))
+    for key, cache, encode in encoders:
+        if cache is not None and cache.exists():
+            raw[key] = torch.from_numpy(np.load(cache))
+            continue
+        raw[key] = torch.cat([encode(frames[i:i + 64]) for i in range(0, len(frames), 64)])  # VAE: the mean
+        if cache is not None:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            np.save(cache, raw[key].numpy())
     return raw
 
 
@@ -119,7 +121,7 @@ class WAMDataset(Dataset):
     their no-op actions removed, so without this a stationary start is out of distribution).
     """
     def __init__(self, vae, files, settings, history_len, frame_chunk, action_chunk, device,
-                 start_padding=False, max_windows=None):
+                 start_padding=False, max_windows=None, dino=None):
         self.history_len, self.frame_chunk, self.action_chunk = history_len, frame_chunk, action_chunk
         self.episodes, self.windows, self.files = [], [], []
         self.pad_action = self.text_table = None  # set after normalization (normalize_datasets)
@@ -129,8 +131,8 @@ class WAMDataset(Dataset):
         with ThreadPoolExecutor(16) as pool:  # files load in parallel (bounded batches); encoding uses one GPU
             for i in range(0, len(files), 32):
                 batch = files[i:i + 32]
-                for raw, path in zip(pool.map(lambda p: read_episode(p, settings), batch), batch):
-                    episodes.append(encode_episode(raw, path, settings, vae, device))
+                for raw, path in zip(pool.map(lambda p: read_episode(p, settings, dino and dino.name), batch), batch):
+                    episodes.append(encode_episode(raw, path, settings, vae, device, dino))
         for path, episode in zip(files, episodes):
             transitions = len(episode['actions'])
             # No episode boundary inside the history; a terminal target is allowed.
@@ -166,9 +168,12 @@ class WAMDataset(Dataset):
         # Frame and state targets, repeated past the episode end and masked.
         target = torch.arange(end, end + self.frame_chunk)
         frames, states = episode['z'][target.clamp_max(last)].float(), episode['proprio'][target.clamp_max(last)]
-        return {'z': frames.flatten(0, 1), 'next_proprio': states, 'frame_mask': (target <= last).float(),
+        item = {'z': frames.flatten(0, 1), 'next_proprio': states, 'frame_mask': (target <= last).float(),
                 'history': history.float(), 'past_actions': past, 'proprio': episode['proprio'][end - 1],
                 'actions': chunk, 'action_mask': action_mask, 'text': self.text_table[episode['prompt']]}
+        if 'dino' in episode:  # features of the current frame
+            item['dino'] = episode['dino'][end - 1]
+        return item
 
 
 # --- Normalization -----------------------------------------------------------------------
@@ -258,7 +263,7 @@ def run_epoch(model, loader, alpha_bars, device, settings, seed, optimizer=None,
             if training:
                 history, level = augment_history(history, settings)
             v_z, v_a, v_o = model(noisy['z'], noisy['actions'], noisy['next_proprio'], t_obs, t_act,
-                                  batch['text'], history, batch['past_actions'], batch['proprio'], level)
+                                  batch['text'], history, batch['past_actions'], batch['proprio'], level, batch.get('dino'))
             # Losses, masked past the episode end.
             frames = batch['frame_mask']  # [B, F]
             per_frame = lambda v, t: ((v - t) ** 2).reshape(B, frames.shape[1], -1).mean(-1)
@@ -299,7 +304,7 @@ def evaluate_modes(model, vae, data, alpha_bars, settings, stats, seed, writer, 
     for mode in ('world', 'policy', 'joint'):
         z, a, o = wam_sample(model, frame_shape, batch['actions'].shape, batch['proprio'].shape[-1], alpha_bars,
                              settings['sample_steps'], mode, batch['text'], batch['history'], batch['past_actions'],
-                             batch['proprio'], actions=batch['actions'],
+                             batch['proprio'], actions=batch['actions'], dino=batch.get('dino'),
                              generator=torch.Generator(device=device).manual_seed(seed))
         if a is not None:
             results[f'action_mse_raw/{mode}'] = action_mse(a)
@@ -333,15 +338,30 @@ def load_vae(path, device):
     return vae
 
 
+def load_pretrained(model, state):
+    """Load a checkpoint, also into a model with optional inputs the checkpoint lacks: those start
+    as a no-op (extra patch-embedding input channels get zero weights, the DINO projection keeps
+    its zero initialization), so the model starts as the checkpoint."""
+    own, state = model.state_dict(), dict(state)
+    for key, value in state.items():
+        if key in own and own[key].shape != value.shape and own[key].shape[0] == value.shape[0]:
+            grown = torch.zeros_like(own[key])
+            grown[:, :value.shape[1]] = value  # new input channels come last
+            state[key] = grown
+    missing, unexpected = model.load_state_dict(state, strict=False)
+    if unexpected or any(not key.startswith('dino_projection') for key in missing):
+        raise SystemExit(f'Checkpoint does not fit the model: missing {missing}, unexpected {unexpected}')
+
+
 def build_model(model_config, init, ema_decay, device):
     """The model and its EMA copy. Fine-tuning (init): the raw weights continue training and
     the EMA continues from the checkpoint's sampling weights."""
     model = WAMDiT.from_config(model_config).to(device)
     if init:
-        model.load_state_dict(init['raw_model_state_dict'] or init['model_state_dict'])
+        load_pretrained(model, init['raw_model_state_dict'] or init['model_state_dict'])
     ema = copy.deepcopy(model).eval().requires_grad_(False) if ema_decay > 0 else None
     if ema is not None and init:
-        ema.load_state_dict(init['model_state_dict'])
+        load_pretrained(ema, init['model_state_dict'])
     return model, ema
 
 
@@ -365,9 +385,12 @@ def main():
     train_files, val_files, test_files = split_files(settings, seed)
     instructions = torch.load(settings['instruction_embeddings'], weights_only=False)['embeddings']
     model_config['text_dim'] = next(iter(instructions.values())).shape[0]
+    dino = DinoEncoder(model_config['dino_model'], device) if model_config.get('dino_model') else None
+    if dino:
+        model_config['dino_dim'] = dino.dim
     max_windows = args.max_batches * settings['batch_size'] if args.max_batches else None
     shape = (model_config['history_len'], model_config['frame_chunk'], model_config['action_chunk'])
-    make = lambda files: WAMDataset(vae, files, settings, *shape, device, settings['start_padding'], max_windows)
+    make = lambda files: WAMDataset(vae, files, settings, *shape, device, settings['start_padding'], max_windows, dino)
     print(f'Encoding episodes on {device} with the frozen VAE...', flush=True)
     train_data, val_data = make(train_files), make(val_files)
     test_data = make(test_files) if test_files else None

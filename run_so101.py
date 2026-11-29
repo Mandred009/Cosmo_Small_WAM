@@ -35,6 +35,7 @@ import numpy as np
 from PIL import Image
 import torch
 
+from dino import DinoEncoder
 from vae_model import build_vae
 from wam import WAMDiT, wam_sample
 
@@ -136,6 +137,7 @@ def main():
     pad = np.asarray(settings['pad_action'], dtype=np.float32)
     size = vae.image_size
     generator = torch.Generator(device=device).manual_seed(args.seed)
+    dino = DinoEncoder(config['model']['dino_model'], device) if config['model'].get('dino_model') else None
 
     def plan(frames, past, state):
         """Relative action chunk [A, joints] and the dreamed frames [F, size, size, 3] (uint8)."""
@@ -143,9 +145,10 @@ def main():
         history = ((vae.encoder(images)[0] - latent_mean) / latent_std)[None]
         past = ((torch.from_numpy(np.stack(past)).to(device) - a_mean) / a_std)[None]
         state = ((torch.from_numpy(state).to(device) - o_mean) / o_std)[None]
+        features = dino(frames[-1][None]).to(device) if dino else None  # DINO features of the current frame
         sample = lambda mode, actions=None: wam_sample(
             model, (1,) + tuple(history.shape[2:]), (1, chunk, len(a_mean)), len(o_mean), alpha_bars, steps,
-            mode, task_vector, history, past, state, actions=actions, generator=generator)
+            mode, task_vector, history, past, state, actions=actions, generator=generator, dino=features)
         z, actions, _ = sample(args.mode)
         if args.mode == 'policy':  # imagine where these actions lead
             z, _, _ = sample('world', actions)
