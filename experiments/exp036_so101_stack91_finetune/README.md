@@ -75,3 +75,5 @@ robot: it does not grasp the first cube properly. Checks:
 If the final checkpoint grasps, checkpoint selection by offline policy error should be replaced
 (e.g. by the final EMA weights at a fixed step budget).
 
+**Final checkpoint on the robot (user):** grasps sometimes but is still bad, also with temporal
+ensembling and with more DDIM steps. Likely under-trained for 73 demos (see exp037).
