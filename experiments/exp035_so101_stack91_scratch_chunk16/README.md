@@ -1,6 +1,6 @@
 # exp035: VAE + WAM from scratch on 91 real stacking demonstrations, 16-action chunks
 
-**Status:** running
+**Status:** done (sharpest world model; policy weaker than the fine-tuned models)
 **Date:** 2026-11-28
 **Builds on:** exp033 (same recipe on 61 demos + recolored copies)
 
@@ -36,8 +36,32 @@ C=experiments/exp035_so101_stack91_scratch_chunk16/config.yaml
 
 ## Results
 
-Pending.
+**VAE** (15 epochs): val MSE **0.00041** (best of all SO-101 VAEs; exp033: 0.00048).
+
+**WAM** (180 epochs, ~190k steps): `best.pt` = epoch 175 (sampled val policy MSE 3.25 over 16-action chunks).
+
+**Offline evaluation** (best.pt, 54 rollouts from the 18 val demos; exp037 final in brackets):
+
+| step | pixel MSE | copy last | state MSE | keep start state |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | **0.0011** (0.0024) | 0.0014 | **0.27** (0.41) | 0.80 |
+| 10 | **0.0047** (0.0052) | 0.0103 | **0.77** (1.12) | 35.9 |
+| 30 | **0.0081** (0.0087) | 0.0254 | **2.70** (3.66) | 491 |
+
+Policy on fixed demo subsets (first 8 of the 16 actions; raw units; first / chunk-8):
+
+| subset | exp035 best (= last) | exp037 final | repeat last |
+| --- | ---: | ---: | ---: |
+| old val 6 | 0.378 / 2.046 | **0.242 / 1.975** | 0.466 / 3.998 |
+| b2 val 6 | 0.407 / 2.550 | **0.251 / 2.218** | 0.626 / 5.957 |
+| b3 val 6 | 0.422 / 2.379 | **0.265 / 2.066** | 0.584 / 5.281 |
+| old train 6 | 0.052 / 0.148 | 0.042 / 0.110 | 0.375 / 3.277 |
 
 ## Conclusion and next steps
 
-Pending.
+The sharpest world model on SO-101 so far: the only model whose one-step dream beats copying the last
+frame (0.0011 vs 0.0014), and the lowest pixel and state error at every horizon. Removing recoloring
+and adding 30 demos improved on exp033. The policy is clearly weaker than the fine-tuned models
+(next action 0.38-0.42 vs 0.24-0.27). Given exp033's robot result (from-scratch models fragile to
+test-day conditions), not the first robot candidate; its VAE is the natural decoder if dreams are to
+be sharpened (a decoder fine-tuned on this scene, or this VAE in a hybrid recipe).
