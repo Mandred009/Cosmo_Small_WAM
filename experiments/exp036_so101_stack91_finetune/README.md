@@ -1,6 +1,6 @@
 # exp036: fine-tune the community WAM (exp026) on 91 real stacking demonstrations
 
-**Status:** running
+**Status:** done (robot test pending; uploaded privately as Mandred009/cosmo-wam-so101-stack91-finetune)
 **Date:** 2026-11-28
 **Builds on:** exp031 (same recipe on 61 demos: picked and placed 3+ cubes; stacked 2/3 with temporal ensembling)
 
@@ -31,8 +31,30 @@ Same recipe, 30 more demonstrations (91), to see how far more data takes it. Run
 
 ## Results
 
-Pending.
+**WAM** (110 epochs): val loss lowest at epoch ~20 (0.494), rising after; sampled val policy MSE kept
+improving: `best.pt` = epoch 75 (1.93 over the 18 val demos).
+
+**Offline evaluation** (best.pt, 54 rollouts from the 18 val demos):
+
+| step | pixel MSE WAM | copy last | state MSE WAM | keep start state |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.0024 | 0.0014 | 0.41 | 0.80 |
+| 10 | 0.0056 | 0.0103 | 1.15 | 35.9 |
+| 30 | 0.0096 | 0.0254 | 4.11 | 491 |
+
+Policy on fixed demo subsets (raw units; first action / 8-action chunk; repeat-last in brackets):
+
+| subset | exp031 (61 demos) | exp036 (91 demos) | repeat last |
+| --- | ---: | ---: | ---: |
+| old val 6 (never trained on by either) | 0.252 / **1.881** | **0.210** / 2.003 | 0.466 / 3.998 |
+| b2 val 6 (never trained on by either) | 0.251 / 2.207 | **0.227** / 2.246 | 0.626 / 5.957 |
+| b3 val 6 (exp036 saw 24 other b3 demos) | 0.310 / 2.349 | **0.230 / 2.094** | 0.584 / 5.281 |
+| old train 6 (trained on by both) | 0.045 / 0.109 | 0.077 / 0.224 | 0.375 / 3.277 |
 
 ## Conclusion and next steps
 
-Pending.
+More demonstrations (61 -> 91) improve the next action on every held-out subset (0.25 -> 0.21-0.23)
+and the chunk on the newest batch, while the chunk on the oldest held-out demos is slightly worse
+(1.88 -> 2.00). It memorizes less: training-demo chunk error doubles (0.11 -> 0.22), so the gap to
+held-out demos shrinks. The world model is unchanged. Offline numbers have predicted the robot poorly,
+so the robot test (same settings as exp031: `--temporal-ensemble-coeff 0.01 --replan 4`) decides.
