@@ -1,6 +1,21 @@
-"""Train the world-action model (wam.py): joint diffusion over the next frames, the next
-robot states and a chunk of future actions, conditioned on history frames, past actions,
-the current state and the task instruction. Settings: the `wam` section of the config."""
+"""Train the world-action model (wam.py). Settings: the `wam` section of the config.
+
+    .venv/bin/python train_wam.py --config config.yaml
+
+1. Data. Every episode's frames are encoded once with the frozen VAE (mean latents, float16,
+   optionally cached on disk). A training window is K history frames and the targets that
+   follow: the next F frames, the next F states and the next A actions.
+2. Normalization. Latents, actions and states are standardized with statistics of the
+   training split (or of the init checkpoint when fine-tuning with keep_init_stats).
+3. Objective. Diffusion with v-prediction on all three targets. Frames/states and actions get
+   independent timesteps; a share of samples is forced into world-model mode (clean actions)
+   and policy mode (observations at maximum noise), so one network learns all three uses.
+   The history is corrupted in training (frame dropout, Gaussian noise of a random level that
+   the model is told) so that it tolerates its own imperfect frames in rollouts.
+4. Evaluation and checkpoints. Every epoch: validation losses and last.pt. Every
+   preview_every epochs: sampled actions/states/frames in raw units and a preview image;
+   best.pt keeps the lowest sampled validation policy error. Sampling uses EMA weights.
+"""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -22,65 +37,25 @@ from vae_model import build_vae
 from wam import WAMDiT, wam_sample
 
 
-class WAMDataset(Dataset):
-    """Episodes cached once as VAE latents; windows index into them without copies.
+# --- Data --------------------------------------------------------------------------------
 
-    A window ending at e = s + K has history z[s:e], past actions a[s:e-1], current state
-    o[e-1]; its targets are frames z[e:e+F], states o[e:e+F] and actions a[e-1:e-1+A]
-    (F = frame_chunk, A = action_chunk), padded past the episode end and masked in the loss.
-    With start_padding, K-1 extra windows per episode begin before frame 0: missing frames
-    repeat the first frame and missing past actions are pad_action. The LIBERO demos have
-    their no-op actions removed, so without this a stationary start is out of distribution.
-    """
-    def __init__(self, vae, files, settings, history_len, frame_chunk, action_chunk, device,
-                 start_padding=False, max_windows=None):
-        self.history_len, self.frame_chunk, self.action_chunk = history_len, frame_chunk, action_chunk
-        self.episodes, self.windows, self.files = [], [], []
-        self.pad_action = self.text_table = None  # set by the trainer after normalization
-        if max_windows is not None:  # quick tests: roughly enough episodes for max_windows
-            files = files[:max(1, max_windows // 100)]
-        episodes = []
-        with ThreadPoolExecutor(16) as pool:  # files load in parallel (bounded batches); encoding uses one GPU
-            for i in range(0, len(files), 32):
-                batch = files[i:i + 32]
-                for raw, path in zip(pool.map(lambda p: read_episode(p, settings), batch), batch):
-                    episodes.append(encode_episode(raw, path, settings, vae, device))
-        for path, episode in zip(files, episodes):
-            transitions = len(episode['actions'])
-            # No episode boundary inside the history; a terminal target is allowed.
-            starts = [s for s in range(transitions - history_len + 1) if not episode['ends'][s:s + history_len - 1].any()]
-            if not starts:
-                continue
-            index = len(self.episodes)
-            self.episodes.append(episode)
-            self.files.append(str(path))
-            first = -(history_len - 1) if start_padding else 0
-            self.windows += [(index, s) for s in range(first, 0)] + [(index, s) for s in starts]
-
-    def __len__(self):
-        return len(self.windows)
-
-    def __getitem__(self, index):
-        episode_index, start = self.windows[index]
-        episode = self.episodes[episode_index]
-        end = start + self.history_len
-        actions, last = episode['actions'], len(episode['z']) - 1
-        chunk = actions[end - 1:end - 1 + self.action_chunk]
-        action_mask = torch.zeros(self.action_chunk)
-        action_mask[:len(chunk)] = 1
-        chunk = torch.cat([chunk, chunk[-1:].expand(self.action_chunk - len(chunk), -1)])
-        if start >= 0:
-            history, past = episode['z'][start:end], actions[start:end - 1]
+def split_files(settings, seed):
+    """Whole test_tasks folders are held out; every other folder is split by episode."""
+    tasks = {}
+    for path in sorted(Path(settings['data_dir']).rglob('episode_*.npz')):
+        tasks.setdefault(path.parent, []).append(path)
+    test_tasks = set(settings['test_tasks'] or [])
+    unknown = test_tasks - {task.name for task in tasks}
+    if unknown:
+        raise SystemExit(f'Unknown test_tasks: {sorted(unknown)}')
+    train, val, test = [], [], []
+    for task, files in sorted(tasks.items()):
+        if task.name in test_tasks:
+            test += files
         else:
-            history = episode['z'][torch.arange(start, end).clamp_min(0)]
-            past = actions[torch.arange(start, end - 1).clamp_min(0)].clone()
-            past[:-start] = self.pad_action  # the first -start past actions precede the episode
-        target = torch.arange(end, end + self.frame_chunk)
-        frames, states = episode['z'][target.clamp_max(last)].float(), episode['proprio'][target.clamp_max(last)]
-        history = history.float()  # latents are cached in float16
-        return {'z': frames.flatten(0, 1), 'next_proprio': states, 'frame_mask': (target <= last).float(),
-                'history': history, 'past_actions': past, 'proprio': episode['proprio'][end - 1],
-                'actions': chunk, 'action_mask': action_mask, 'text': self.text_table[episode['prompt']]}
+            task_train, task_val = split_episodes(files, settings['val_fraction'], seed)
+            train, val = train + task_train, val + task_val
+    return train, val, test
 
 
 def latent_cache_path(path, settings):
@@ -133,15 +108,109 @@ def encode_episode(raw, path, settings, vae, device):
     return raw
 
 
-def augment_history(history, settings):
-    """Training-time history corruption: frame dropout, then Gaussian noise of a random level."""
-    batch = len(history)
-    if settings['history_dropout'] > 0:  # zero (= the mean latent) whole history frames
-        dropped = torch.rand(batch, history.shape[1], 1, 1, 1, device=history.device) < settings['history_dropout']
-        history = history.masked_fill(dropped, 0.0)
-    level = torch.rand(batch, device=history.device) * settings['history_noise_max']
-    return history + level.view(-1, 1, 1, 1, 1) * torch.randn_like(history), level
+class WAMDataset(Dataset):
+    """Episodes held once as latents; windows index into them without copies.
 
+    A window ending at e = s + K has history z[s:e], past actions a[s:e-1] and current state
+    o[e-1]. Its targets are frames z[e:e+F], states o[e:e+F] and actions a[e-1:e-1+A]
+    (F = frame_chunk, A = action_chunk), padded past the episode end and masked in the loss.
+    With start_padding, K-1 extra windows per episode begin before frame 0: missing frames
+    repeat the first frame and missing past actions are pad_action (the LIBERO demos have
+    their no-op actions removed, so without this a stationary start is out of distribution).
+    """
+    def __init__(self, vae, files, settings, history_len, frame_chunk, action_chunk, device,
+                 start_padding=False, max_windows=None):
+        self.history_len, self.frame_chunk, self.action_chunk = history_len, frame_chunk, action_chunk
+        self.episodes, self.windows, self.files = [], [], []
+        self.pad_action = self.text_table = None  # set after normalization (normalize_datasets)
+        if max_windows is not None:  # quick tests: roughly enough episodes for max_windows
+            files = files[:max(1, max_windows // 100)]
+        episodes = []
+        with ThreadPoolExecutor(16) as pool:  # files load in parallel (bounded batches); encoding uses one GPU
+            for i in range(0, len(files), 32):
+                batch = files[i:i + 32]
+                for raw, path in zip(pool.map(lambda p: read_episode(p, settings), batch), batch):
+                    episodes.append(encode_episode(raw, path, settings, vae, device))
+        for path, episode in zip(files, episodes):
+            transitions = len(episode['actions'])
+            # No episode boundary inside the history; a terminal target is allowed.
+            starts = [s for s in range(transitions - history_len + 1) if not episode['ends'][s:s + history_len - 1].any()]
+            if not starts:
+                continue
+            index = len(self.episodes)
+            self.episodes.append(episode)
+            self.files.append(str(path))
+            first = -(history_len - 1) if start_padding else 0
+            self.windows += [(index, s) for s in range(first, 0)] + [(index, s) for s in starts]
+
+    def __len__(self):
+        return len(self.windows)
+
+    def __getitem__(self, index):
+        episode_index, start = self.windows[index]
+        episode = self.episodes[episode_index]
+        end = start + self.history_len
+        actions, last = episode['actions'], len(episode['z']) - 1
+        # Action targets, repeated past the episode end and masked.
+        chunk = actions[end - 1:end - 1 + self.action_chunk]
+        action_mask = torch.zeros(self.action_chunk)
+        action_mask[:len(chunk)] = 1
+        chunk = torch.cat([chunk, chunk[-1:].expand(self.action_chunk - len(chunk), -1)])
+        # History and past actions; start-padded windows repeat frame 0 and use pad_action.
+        if start >= 0:
+            history, past = episode['z'][start:end], actions[start:end - 1]
+        else:
+            history = episode['z'][torch.arange(start, end).clamp_min(0)]
+            past = actions[torch.arange(start, end - 1).clamp_min(0)].clone()
+            past[:-start] = self.pad_action  # the first -start past actions precede the episode
+        # Frame and state targets, repeated past the episode end and masked.
+        target = torch.arange(end, end + self.frame_chunk)
+        frames, states = episode['z'][target.clamp_max(last)].float(), episode['proprio'][target.clamp_max(last)]
+        return {'z': frames.flatten(0, 1), 'next_proprio': states, 'frame_mask': (target <= last).float(),
+                'history': history.float(), 'past_actions': past, 'proprio': episode['proprio'][end - 1],
+                'actions': chunk, 'action_mask': action_mask, 'text': self.text_table[episode['prompt']]}
+
+
+# --- Normalization -----------------------------------------------------------------------
+
+def compute_stats(train_data, instructions):
+    """Normalization statistics from the training split, saved in every checkpoint.
+
+    Latents: one global mean/std (accumulated in float64; the float16 cache can be large).
+    Actions and states: per dimension, std floored at 0.01 so a dimension that barely varies
+    in training cannot blow up on new data. Instruction embeddings: centered on the training
+    instructions' mean and scaled (raw cosine similarity between tasks is 0.8-0.99).
+    """
+    count = sum(e['z'].numel() for e in train_data.episodes)
+    mean = sum(e['z'].double().sum() for e in train_data.episodes) / count
+    std = (sum(((e['z'].double() - mean) ** 2).sum() for e in train_data.episodes) / count).sqrt()
+    actions = torch.cat([e['actions'] for e in train_data.episodes])
+    states = torch.cat([e['proprio'] for e in train_data.episodes])
+    train_text = torch.stack([instructions[p] for p in sorted({e['prompt'] for e in train_data.episodes})])
+    stats = {'latent': (mean.float(), std.float().clamp_min(1e-6)),
+             'action_mean': actions.mean(0), 'action_std': actions.std(0, unbiased=False).clamp_min(1e-2),
+             'proprio_mean': states.mean(0), 'proprio_std': states.std(0, unbiased=False).clamp_min(1e-2),
+             'text_mean': train_text.mean(0), 'instructions': instructions}
+    stats['text_scale'] = (train_text - stats['text_mean']).std().clamp_min(1e-6)
+    return stats
+
+
+def normalize_datasets(datasets, stats, settings):
+    """Standardize every episode in place and give the datasets their instruction table."""
+    text_table = {p: (e - stats['text_mean']) / stats['text_scale'] for p, e in stats['instructions'].items()}
+    pad_action = (torch.tensor(settings['pad_action'], dtype=torch.float32) - stats['action_mean']) / stats['action_std']
+    for data in datasets:
+        missing = {e['prompt'] for e in data.episodes} - text_table.keys()
+        if missing:
+            raise SystemExit(f'No instruction embedding for {sorted(missing)}; run embed_instructions.py')
+        data.text_table, data.pad_action = text_table, pad_action
+        for e in data.episodes:
+            e['z'].sub_(stats['latent'][0]).div_(stats['latent'][1])
+            e['actions'].sub_(stats['action_mean']).div_(stats['action_std'])
+            e['proprio'].sub_(stats['proprio_mean']).div_(stats['proprio_std'])
+
+
+# --- Training ----------------------------------------------------------------------------
 
 def sample_timesteps(batch, num_timesteps, settings, device, generator=None):
     """Independent observation/action timesteps, with forced world-model and policy cases."""
@@ -155,16 +224,28 @@ def sample_timesteps(batch, num_timesteps, settings, device, generator=None):
     return t_obs, t_act
 
 
+def augment_history(history, settings):
+    """Training-time history corruption: frame dropout, then Gaussian noise of a random level."""
+    batch = len(history)
+    if settings['history_dropout'] > 0:  # zero (= the mean latent) whole history frames
+        dropped = torch.rand(batch, history.shape[1], 1, 1, 1, device=history.device) < settings['history_dropout']
+        history = history.masked_fill(dropped, 0.0)
+    level = torch.rand(batch, device=history.device) * settings['history_noise_max']
+    return history + level.view(-1, 1, 1, 1, 1) * torch.randn_like(history), level
+
+
 def run_epoch(model, loader, alpha_bars, device, settings, seed, optimizer=None, ema=None, ema_decay=0.0):
-    """Returns mean (total, frame, action, state) v-prediction losses."""
+    """One pass over a loader (training when an optimizer is given; validation noise is fixed).
+    Returns the mean (total, frame, action, state) v-prediction losses."""
     training = optimizer is not None
     model.train(training)
-    generator = None if training else torch.Generator(device=device).manual_seed(seed)  # fixed val noise
+    generator = None if training else torch.Generator(device=device).manual_seed(seed)
     totals, count = torch.zeros(4), 0
     with torch.set_grad_enabled(training):
         for batch in loader:
             batch = {key: value.to(device) for key, value in batch.items()}
             B = len(batch['z'])
+            # Noise each target at its timestep; the model predicts v = sqrt(ab)*noise - sqrt(1-ab)*x0.
             t_obs, t_act = sample_timesteps(B, len(alpha_bars), settings, device, generator)
             noisy, targets = {}, {}
             for key, t in (('z', t_obs), ('next_proprio', t_obs), ('actions', t_act)):
@@ -172,13 +253,14 @@ def run_epoch(model, loader, alpha_bars, device, settings, seed, optimizer=None,
                 ab = alpha_bars[t].view(-1, *([1] * (x0.dim() - 1)))
                 noise = torch.randn(x0.shape, device=device, generator=generator)
                 noisy[key] = ab.sqrt() * x0 + (1 - ab).sqrt() * noise
-                targets[key] = ab.sqrt() * noise - (1 - ab).sqrt() * x0  # v-prediction
+                targets[key] = ab.sqrt() * noise - (1 - ab).sqrt() * x0
             history, level = batch['history'], torch.zeros(B, device=device)
             if training:
                 history, level = augment_history(history, settings)
             v_z, v_a, v_o = model(noisy['z'], noisy['actions'], noisy['next_proprio'], t_obs, t_act,
                                   batch['text'], history, batch['past_actions'], batch['proprio'], level)
-            frames = batch['frame_mask']  # [B, F]: 0 past the episode end
+            # Losses, masked past the episode end.
+            frames = batch['frame_mask']  # [B, F]
             per_frame = lambda v, t: ((v - t) ** 2).reshape(B, frames.shape[1], -1).mean(-1)
             frame_loss = (per_frame(v_z, targets['z']) * frames).sum() / frames.sum()
             state_loss = (per_frame(v_o, targets['next_proprio']) * frames).sum() / frames.sum()
@@ -202,7 +284,8 @@ def run_epoch(model, loader, alpha_bars, device, settings, seed, optimizer=None,
 
 @torch.no_grad()
 def evaluate_modes(model, vae, data, alpha_bars, settings, stats, seed, writer, epoch, path, device, prefix):
-    """Sample all three modes on fixed windows; log errors in raw units and a preview image."""
+    """Sample all three modes on fixed windows; log errors in raw units and a preview image
+    (rows: last history frame | target | world-model prediction)."""
     indices = torch.linspace(0, len(data) - 1, min(settings['metric_windows'], len(data))).long().tolist()
     batch = {key: torch.stack([data[i][key] for i in indices]).to(device) for key in data[0]}
     frame_shape = batch['history'].shape[:1] + batch['history'].shape[2:]  # one frame [B,C,H,W]
@@ -234,34 +317,36 @@ def evaluate_modes(model, vae, data, alpha_bars, settings, stats, seed, writer, 
         writer.add_scalar(f'{prefix}/{name}', value, epoch)
     mean, std = [value.to(device) for value in stats['latent']]
     decode = lambda z: vae.decoder(z[:4, :C] * std + mean).clamp(0, 1)
-    rows = zip(decode(batch['history'][:, -1]), decode(batch['z']), decode(world_frames))  # last | target | prediction
+    rows = zip(decode(batch['history'][:, -1]), decode(batch['z']), decode(world_frames))
     grid = torch.cat([torch.cat(row, dim=2) for row in rows], dim=1).cpu()
     writer.add_image(f'{prefix}/last_target_world_prediction', grid, epoch)
     Image.fromarray((grid.permute(1, 2, 0) * 255).round().byte().numpy()).save(path)
     return results
 
 
-def split_files(settings, seed):
-    """Whole test tasks are held out; every other task (folder) is split by episode."""
-    tasks = {}
-    for path in sorted(Path(settings['data_dir']).rglob('episode_*.npz')):
-        tasks.setdefault(path.parent, []).append(path)
-    test_tasks = set(settings['test_tasks'] or [])
-    unknown = test_tasks - {task.name for task in tasks}
-    if unknown:
-        raise SystemExit(f'Unknown test_tasks: {sorted(unknown)}')
-    train, val, test = [], [], []
-    for task, files in sorted(tasks.items()):
-        if task.name in test_tasks:
-            test += files
-        else:
-            task_train, task_val = split_episodes(files, settings['val_fraction'], seed)
-            train, val = train + task_train, val + task_val
-    return train, val, test
+# --- Main --------------------------------------------------------------------------------
+
+def load_vae(path, device):
+    checkpoint = torch.load(path, map_location='cpu', weights_only=True)
+    vae = build_vae(checkpoint['config']['model']).to(device).eval().requires_grad_(False)
+    vae.load_state_dict(checkpoint['model_state_dict'])
+    return vae
+
+
+def build_model(model_config, init, ema_decay, device):
+    """The model and its EMA copy. Fine-tuning (init): the raw weights continue training and
+    the EMA continues from the checkpoint's sampling weights."""
+    model = WAMDiT.from_config(model_config).to(device)
+    if init:
+        model.load_state_dict(init['raw_model_state_dict'] or init['model_state_dict'])
+    ema = copy.deepcopy(model).eval().requires_grad_(False) if ema_decay > 0 else None
+    if ema is not None and init:
+        ema.load_state_dict(init['model_state_dict'])
+    return model, ema
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--config', default=str(Path(__file__).with_name('config.yaml')))
     parser.add_argument('--epochs', type=int)
     parser.add_argument('--device', help='cpu, cuda, etc.; auto-detected by default')
@@ -274,11 +359,9 @@ def main():
     seed = settings['seed']
     torch.manual_seed(seed)
     device = torch.device(args.device or ('cuda' if torch.cuda.is_available() else 'cpu'))
+    vae = load_vae(settings['vae_checkpoint'], device)
 
-    vae_checkpoint = torch.load(settings['vae_checkpoint'], map_location='cpu', weights_only=True)
-    vae = build_vae(vae_checkpoint['config']['model']).to(device).eval().requires_grad_(False)
-    vae.load_state_dict(vae_checkpoint['model_state_dict'])
-
+    # Data: split by episode, encode to latents, cut into windows.
     train_files, val_files, test_files = split_files(settings, seed)
     instructions = torch.load(settings['instruction_embeddings'], weights_only=False)['embeddings']
     model_config['text_dim'] = next(iter(instructions.values())).shape[0]
@@ -288,60 +371,31 @@ def main():
     print(f'Encoding episodes on {device} with the frozen VAE...', flush=True)
     train_data, val_data = make(train_files), make(val_files)
     test_data = make(test_files) if test_files else None
-    datasets = [data for data in (train_data, val_data, test_data) if data is not None]
 
-    # Normalization from training data only, kept in the checkpoint for sampling/evaluation:
-    # one global mean/std for latents; per dimension for actions and states (std floor 0.01
-    # so a dimension that barely varies in training cannot blow up unseen data); instruction
-    # embeddings centered on the training tasks' mean (raw cosine between tasks is 0.8-0.99).
-    # Latent mean/std accumulated in float64 per episode (the float16 cache can be large).
-    count = sum(e['z'].numel() for e in train_data.episodes)
-    mean = sum(e['z'].double().sum() for e in train_data.episodes) / count
-    std = (sum(((e['z'].double() - mean) ** 2).sum() for e in train_data.episodes) / count).sqrt()
-    actions = torch.cat([e['actions'] for e in train_data.episodes])
-    states = torch.cat([e['proprio'] for e in train_data.episodes])
-    train_text = torch.stack([instructions[p] for p in sorted({e['prompt'] for e in train_data.episodes})])
-    stats = {'latent': (mean.float(), std.float().clamp_min(1e-6)),
-             'action_mean': actions.mean(0), 'action_std': actions.std(0, unbiased=False).clamp_min(1e-2),
-             'proprio_mean': states.mean(0), 'proprio_std': states.std(0, unbiased=False).clamp_min(1e-2),
-             'text_mean': train_text.mean(0), 'instructions': instructions}
-    stats['text_scale'] = (train_text - stats['text_mean']).std().clamp_min(1e-6)
-    del actions, states
+    # Normalization: this data's statistics, or the init checkpoint's (fine-tuning).
+    stats = compute_stats(train_data, instructions)
     init = torch.load(settings['init_checkpoint'], map_location='cpu', weights_only=False) if settings['init_checkpoint'] else None
     if init and settings.get('keep_init_stats'):
-        # Fine-tune: normalize as the pretrained model did; only the instruction table is this data's.
-        stats = {**init['stats'], 'instructions': instructions}
-    text_table = {p: (e - stats['text_mean']) / stats['text_scale'] for p, e in instructions.items()}
-    pad_action = (torch.tensor(settings['pad_action'], dtype=torch.float32) - stats['action_mean']) / stats['action_std']
-    for data in datasets:
-        missing = {e['prompt'] for e in data.episodes} - text_table.keys()
-        if missing:
-            raise SystemExit(f'No instruction embedding for {sorted(missing)}; run embed_instructions.py')
-        data.text_table, data.pad_action = text_table, pad_action
-        for e in data.episodes:
-            e['z'].sub_(stats['latent'][0]).div_(stats['latent'][1])
-            e['actions'].sub_(stats['action_mean']).div_(stats['action_std'])
-            e['proprio'].sub_(stats['proprio_mean']).div_(stats['proprio_std'])
+        stats = {**init['stats'], 'instructions': instructions}  # only the instruction table is this data's
+    normalize_datasets([d for d in (train_data, val_data, test_data) if d is not None], stats, settings)
     loader = lambda data, shuffle=False: DataLoader(data, batch_size=settings['batch_size'], shuffle=shuffle)
     train_loader, val_loader = loader(train_data, True), loader(val_data)
     test_loader = loader(test_data) if test_data else None
     print(f'Episodes train/val/test: {len(train_data.files)}/{len(val_data.files)}/{len(test_files)} | '
           f'windows: {len(train_data)}/{len(val_data)}/{len(test_data) if test_data else 0}', flush=True)
 
-    model = WAMDiT.from_config(model_config).to(device)
-    if init:  # fine-tune: raw weights train, the EMA continues from the checkpoint's sampling weights
-        model.load_state_dict(init['raw_model_state_dict'] or init['model_state_dict'])
-        print(f"Initialized from {settings['init_checkpoint']} (epoch {init['epoch']})", flush=True)
+    # Model, EMA, optimizer and the diffusion schedule.
     ema_decay = settings['ema_decay']
-    ema = copy.deepcopy(model).eval().requires_grad_(False) if ema_decay > 0 else None
-    if ema is not None and init:
-        ema.load_state_dict(init['model_state_dict'])
+    model, ema = build_model(model_config, init, ema_decay, device)
+    if init:
+        print(f"Initialized from {settings['init_checkpoint']} (epoch {init['epoch']})", flush=True)
     eval_model = ema if ema is not None else model
     params = {'wam': count_params(model), 'vae_frozen': count_params(vae)}
     print(f"WAM params: {params['wam']['total']:,}", flush=True)
     optimizer = torch.optim.AdamW(model.parameters(), lr=settings['lr'], weight_decay=settings['weight_decay'])
     betas = torch.linspace(diffusion['beta_start'], diffusion['beta_end'], diffusion['num_timesteps'], device=device)
     alpha_bars = torch.cumprod(1 - betas, dim=0)
+
     output_dir = args.output_dir or Path(settings['output_dir'])
     output_dir.mkdir(parents=True, exist_ok=True)
     best_metric, started = float('inf'), time.time()
@@ -358,6 +412,7 @@ def main():
                     writer.add_scalar(f'v_mse_{name}/{split}', value, epoch)
             message = f'Epoch {epoch}/{epochs} | ' + ' | '.join(
                 f'{split} ' + ' '.join(f'{n}={v:.4f}' for n, v in zip(names, values)) for split, values in losses.items())
+
             results = None
             if epoch % settings['preview_every'] == 0 or epoch == epochs:
                 results = evaluate_modes(eval_model, vae, val_data, alpha_bars, settings, stats, seed, writer, epoch,
@@ -368,6 +423,7 @@ def main():
                                                   epoch, output_dir / 'predictions_test.png', device, 'eval_test')
                     message += f" | test {test_results['action_mse_raw/policy']:.5f}"
             print(message, flush=True)
+
             checkpoint = {
                 'epoch': epoch, 'config': config, 'model_state_dict': eval_model.state_dict(),
                 'raw_model_state_dict': model.state_dict() if ema is not None else None,
@@ -380,7 +436,6 @@ def main():
             if settings['save_every'] and epoch % settings['save_every'] == 0:  # small EMA-only snapshot
                 torch.save({k: v for k, v in checkpoint.items() if k not in ('optimizer_state_dict', 'raw_model_state_dict')},
                            output_dir / f'epoch_{epoch:03d}.pt')
-            # best.pt by sampled policy error: the action v-loss can overfit while samples improve.
             if results and results['action_mse_raw/policy'] < best_metric:
                 best_metric = results['action_mse_raw/policy']
                 torch.save({**checkpoint, 'best_metric': best_metric}, output_dir / 'best.pt')

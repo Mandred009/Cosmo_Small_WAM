@@ -31,13 +31,17 @@ and a chunk of future actions. The same network works as:
 
 **Real SO-101 arm, wrist camera only.** Pretrained on 236 public SO-100/101 wrist-camera
 datasets (12.6k episodes), then fine-tuned on 61 teleoperated cube-stacking demonstrations of
-one scene (plus cube-recolored copies). Offline, on held-out demonstrations never trained on:
+one scene:
 
 | | Result |
 | --- | --- |
-| Robot state, rolled out 30 steps from own predictions | ~150× more accurate than holding still |
-| World model, imagined rollouts | pixel error 2.4× below copying the last frame at 30 steps; scene layout kept ~20 steps, somewhat blurred |
-| Policy, 8-action chunks | ~2× more accurate than repeating the last action; training demonstrations are fit far better than new ones, so more demonstrations are needed |
+| **Closed loop on the real robot** (`run_so101.py`, temporal ensembling) | **stacks the cube in 2 of 3 attempts** |
+| Robot state, rolled out 30 steps from own predictions (held-out demos) | ~150× more accurate than holding still |
+| World model, imagined rollouts (held-out demos) | pixel error 2.4× below copying the last frame at 30 steps; scene layout kept ~20 steps, somewhat blurred |
+
+Two lessons from the robot: offline action error predicted closed-loop success poorly, and a
+model trained from scratch on one scene, despite sharper imagined frames offline, was fragile on
+the robot; the community-pretrained, fine-tuned model was robust.
 
 Pretraining alone learns the arm dynamics and transfers state prediction to unseen datasets,
 but frames across that many different scenes stay blurry at this model size.
@@ -47,7 +51,7 @@ latent diffusion, GameNGen-style noisy history, UWM-style separate timesteps for
 actions) rather than introducing a new one. The goal is a compact, fully open, reproducible
 pipeline from raw data to a simulator benchmark and real-robot data, small enough to train
 and study on one consumer GPU. Every design decision is backed by a documented experiment
-on the [`exp` branch](../../tree/exp), including the ones that failed.
+on the [`exp` branch](../../tree/exp) (37 experiments), including the ones that failed.
 
 ## Setup
 
@@ -187,7 +191,7 @@ Each episode is an `episode_*.npz` with T transitions:
 
 ## Experiments
 
-This branch holds only the current recipe. The full experiment history (27 experiments,
+This branch holds only the current recipe. The full experiment history (37 experiments,
 each with its config and a write-up of what worked and what did not, plus the experiment
 guideline and index) is on the `exp` branch:
 

@@ -1,6 +1,6 @@
 # Cosmo configuration template: the current recipe (exp008 VAE, exp025 world-action model)
 # on all 40 LIBERO tasks. For an experiment, copy this file and edit only the copy
-# (see experiment.md). Train in two stages:
+# (the experiment guideline is experiment.md on the exp branch). Train in two stages:
 #   .venv/bin/python train_vae.py --config <config>
 #   .venv/bin/python train_wam.py --config <config>
 vae:
