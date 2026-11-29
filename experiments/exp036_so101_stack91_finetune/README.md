@@ -1,6 +1,6 @@
 # exp036: fine-tune the community WAM (exp026) on 91 real stacking demonstrations
 
-**Status:** done (robot test pending; uploaded privately as Mandred009/cosmo-wam-so101-stack91-finetune)
+**Status:** done; **robot: best.pt fails to grasp the first cube** (final checkpoint uploaded for a test)
 **Date:** 2026-11-28
 **Builds on:** exp031 (same recipe on 61 demos: picked and placed 3+ cubes; stacked 2/3 with temporal ensembling)
 
@@ -58,3 +58,20 @@ and the chunk on the newest batch, while the chunk on the oldest held-out demos 
 (1.88 -> 2.00). It memorizes less: training-demo chunk error doubles (0.11 -> 0.22), so the gap to
 held-out demos shrinks. The world model is unchanged. Offline numbers have predicted the robot poorly,
 so the robot test (same settings as exp031: `--temporal-ensemble-coeff 0.01 --replan 4`) decides.
+
+## Robot test (2026-11-28, user)
+
+`best.pt` (epoch 75, `Mandred009/cosmo-wam-so101-stack91-finetune`) is worse than exp031 on the
+robot: it does not grasp the first cube properly. Checks:
+
+- Demo batches are consistent (median length 58-61 s, arm speed 6.8 / 8.3 / 8.0 deg/s, first gripper
+  close at ~8 s; the newest batches grasp at a somewhat different arm pose, but exp031 already trained
+  on batch 2). No style change that would explain it.
+- Checkpoint: exp031's `best.pt` was its final epoch (~115k steps); exp036's is epoch 75 of 110
+  (~78k steps), picked by sampled val policy MSE. On LIBERO, exp034's early-picked checkpoint was
+  also poor in closed loop. The final checkpoint (epoch 110, ~115k steps) is uploaded as
+  `Mandred009/cosmo-wam-so101-stack91-finetune-last` for a robot test.
+
+If the final checkpoint grasps, checkpoint selection by offline policy error should be replaced
+(e.g. by the final EMA weights at a fixed step budget).
+
