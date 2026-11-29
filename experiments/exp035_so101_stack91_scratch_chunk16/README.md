@@ -1,6 +1,6 @@
 # exp035: VAE + WAM from scratch on 91 real stacking demonstrations, 16-action chunks
 
-**Status:** done (sharpest world model; policy weaker than the fine-tuned models)
+**Status:** done (sharpest world model offline; **robot: does not work well**)
 **Date:** 2026-11-28
 **Builds on:** exp033 (same recipe on 61 demos + recolored copies)
 
@@ -65,3 +65,17 @@ and adding 30 demos improved on exp033. The policy is clearly weaker than the fi
 (next action 0.38-0.42 vs 0.24-0.27). Given exp033's robot result (from-scratch models fragile to
 test-day conditions), not the first robot candidate; its VAE is the natural decoder if dreams are to
 be sharpened (a decoder fine-tuned on this scene, or this VAE in a hybrid recipe).
+
+## Robot test (2026-11-29, user)
+
+Does not work well on the real robot, like the other from-scratch model (exp033): sharp offline
+dreams do not carry over to robust closed-loop control on test day.
+
+**Plan stability check** (exp031, 6 held-out demos, plans 4 steps apart, 10 DDIM steps, raw action
+units): consecutive plans disagree about the same future actions almost as much as they disagree
+with the demonstration (joint mode 1.66 vs 1.84), and dreams of the same future frames differ by
+~1 latent std between plans. Starting every plan from the same noise does not help (1.69), so the
+instability comes from the model, not the sampler's seed. Policy mode (actions do not attend to
+denoising frames) is more consistent and more accurate (1.47 / 1.75) than joint mode (1.66 / 1.84):
+worth testing on the robot (`--mode policy`).
+
