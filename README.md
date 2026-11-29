@@ -164,10 +164,6 @@ A window shows the live wrist view next to the frames the model expects, and eac
 saved as a side-by-side MP4 in `rollouts/`. `--dry-run` plans and dreams while the arm holds
 still; remove it to let the model move the arm. Planning (joint mode, 10 DDIM steps) takes
 ~0.1 s per 8-action chunk on an RTX 3090; the arm executes 4 actions per chunk at 15 Hz.
-Add `--async` to plan in a background thread while the arm moves: the arm runs at a steady 15 Hz
-instead of pausing for each plan, at the price of plans that are a few steps old when they arrive
-(relative actions still apply to the current state). Every run saves a timing log next to the MP4
-(step period, planning time, age of the executed plan) and prints a summary.
 Add `--temporal-ensemble-coeff 0.01` to blend predictions from overlapping chunks for each
 control step. Positive values favor older predictions, negative values favor newer ones, and
 zero weights them equally. The dream view still shows the latest sampled chunk. Use a smaller
