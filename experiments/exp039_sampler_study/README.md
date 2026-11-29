@@ -46,3 +46,9 @@ for the same 4 future steps). Samplers:
   With the current world model, following the dream amplifies its instability; a more stable world
   model (exp038, 100M pretraining) is the precondition for actions that use the imagination.
 - Robot candidate: exp031, joint mode, `--sample-steps 3 --replan 2 --temporal-ensemble-coeff 0.01`.
+
+**Robot test (user): 3 DDIM steps is not good**, despite the best offline numbers. Lower offline
+action error and plan-to-plan disagreement come from samples closer to the average future, which
+MSE rewards but the robot does not (an averaged grasp is between options, not a grasp). Another case
+of offline metrics not predicting closed-loop success; the robot setting stays joint mode, 10 DDIM
+steps, `--temporal-ensemble-coeff 0.01 --replan 4`.
