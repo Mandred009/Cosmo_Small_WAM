@@ -1,0 +1,74 @@
+# exp040: copied from exp031; changed lines are marked "# EXP (exp040)". No VAE training: the WAM uses exp026's VAE.
+vae:
+  model:
+    image_size: 256
+    latent_dim: 32  # EXP: was 64; float16 latents of 3.1M frames fit in RAM (51 GB)
+    depth: 4
+    width: 128  # channels added per level (128, 256, 384, 512)
+    res_blocks: 2  # residual blocks per resolution, in encoder and decoder
+    activation: "relu"
+  train:
+    data_dir: "data/so101_stack_v2_orig"  # EXP (exp031): unused (no VAE training)
+    camera: "wrist_rgb"  # EXP: wrist camera only
+    val_dir: null  # EXP: validate on held-out episodes of all training datasets
+    test_tasks: []  # EXP (exp027): none (single scene)
+    val_fraction: 0.2
+    frame_stride: 1  # EXP (exp028): ~24k training frames per epoch
+    lr: 1.0e-4
+    batch_size: 16
+    epochs: 40  # EXP (exp028): ~1M frame updates, as exp027
+    beta: 1.0e-6  # KL weight (MSE is a pixel mean, KL a sum over latents)
+    seed: 42
+    output_dir: "runs/exp040_so101_stack61_currentframe/vae"  # EXP (unused)
+
+wam:
+  model:
+    d_model: 512
+    heads: 8
+    no_dit_blocks: 10
+    dropout: 0.0
+    in_channels_z: 32  # EXP: = vae.model.latent_dim
+    patch_size: 2
+    seq_len: 64  # frame tokens: (16 / patch_size)^2
+    history_len: 8  # history frames (K)
+    frame_chunk: 8  # future frames and states generated per call (F)
+    action_chunk: 8  # future actions generated per call (A)
+    current_frame: true  # EXP (exp040): latest frame uncompressed into the patch embedding (zero-init)
+    no_actions: 6  # EXP: SO-101 joints (5) + gripper
+    obs_len: 6  # EXP: SO-101 joint state
+  diffusion:  # linear schedule, v-prediction, DDIM sampling
+    num_timesteps: 1000
+    beta_start: 1.0e-4
+    beta_end: 0.02
+  train:
+    data_dir: "data/so101_stack_v2_orig"  # EXP (exp031): 61 teleoperated demonstrations (old 31 + new 30); folders <variant>__b1 (episodes 0-30) / __b2 (31-60)
+    camera: "wrist_rgb"  # EXP
+    proprio_source: "state"  # EXP: recorded joint state
+    relative_actions: true  # EXP: joint deltas, robust to calibration differences between arms
+    pad_action: [0, 0, 0, 0, 0, 0]  # EXP: hold still (relative actions)
+    instruction_embeddings: "data/so101_stack_v2_orig/instruction_embeddings.pt"  # EXP (exp028): 1 instruction
+    test_tasks: []  # EXP (exp027): none (single scene); validation = 20% of episodes
+    val_fraction: 0.2  # held-out episodes of every training task
+    vae_checkpoint: "runs/exp026_so101_wrist/vae/best.pt"  # EXP (exp030): community VAE (val MSE 0.00087 on this scene)
+    init_checkpoint: "runs/exp026_so101_wrist/wam/best.pt"  # EXP (exp030): community-pretrained WAM (12.6k episodes)
+    keep_init_stats: true  # EXP (exp030): normalize as exp026
+    output_dir: "runs/exp040_so101_stack61_currentframe/wam"  # EXP (exp030)
+    latent_cache: "data/latent_cache"  # EXP: encode once (~51 GB), reuse in later runs
+    lr: 1.0e-4
+    weight_decay: 0.01
+    batch_size: 64
+    epochs: 160  # EXP (exp031): ~700 steps/epoch, ~115k steps (as exp030)
+    max_hours: null  # EXP (exp027)
+    seed: 42
+    ema_decay: 0.9999  # sampling uses the EMA weights
+    history_noise_max: 0.7  # history noise std ~ U(0, max) in training, embedded as conditioning
+    history_dropout: 0.2  # zero each history frame with this probability in training
+    start_padding: true  # K-1 windows per episode before frame 0 (first frame repeated, pad_action)
+    p_world_mode: 0.25  # share of samples with clean actions (world-model mode)
+    p_policy_mode: 0.25  # share of samples with fully noised observations (policy mode)
+    action_loss_weight: 1.0
+    proprio_loss_weight: 1.0
+    sample_steps: 50  # DDIM steps
+    metric_windows: 256  # windows sampled per epoch for metrics; best.pt = lowest val policy action MSE
+    preview_every: 5  # EXP (exp031)
+    save_every: 20  # EXP (exp031)

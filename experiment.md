@@ -154,3 +154,5 @@ Experiments exp001-exp025 run with the code at the git tag `pre-cleanup`; their 
 | exp037 | [so101_stack91_finetune_long](experiments/exp037_so101_stack91_finetune_long/README.md) | done | Continue exp036 to ~175k steps (same steps per demo as exp031); final weights | Training-demo fit now equals exp031 (0.110 vs 0.109), held-out unchanged; robot test pending |
 | exp038 | [so101_wrist_100m](experiments/exp038_so101_wrist_100m/README.md) | running | exp026 community pretraining with a 102M WAM (768 wide, 9 blocks), 48 h | — |
 | exp039 | [sampler_study](experiments/exp039_sampler_study/README.md) | done | Samplers × DDIM steps on exp031/exp037 (no training) | Offline: fewer steps better, imagine-then-act worst. **Robot: 3 steps not good**; keep 10 steps |
+| exp040 | [so101_stack61_currentframe](experiments/exp040_so101_stack61_currentframe/README.md) | running | exp031 + the current frame's latent uncompressed into the patch embedding | — |
+| exp041 | [so101_stack61_dino](experiments/exp041_so101_stack61_dino/README.md) | running | exp031 + DINOv2-small features of the current frame added to the frame tokens | — |

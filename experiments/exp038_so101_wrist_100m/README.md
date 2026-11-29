@@ -26,7 +26,8 @@ stacking demos with the exp031 recipe and test on the robot.
 ## Commands
 
 ```bash
-.venv/bin/python train_wam.py --config experiments/exp038_so101_wrist_100m/config.yaml 2>&1 | tee runs/exp038_so101_wrist_100m/wam.log
+# run from a copy of the config in the run folder (a branch switch removed the original mid-run once)
+.venv/bin/python train_wam.py --config runs/exp038_so101_wrist_100m/config.yaml 2>&1 | tee runs/exp038_so101_wrist_100m/wam.log
 .venv/bin/python eval_wam.py runs/exp038_so101_wrist_100m
 ```
 
