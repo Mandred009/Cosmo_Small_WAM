@@ -25,6 +25,7 @@ torque, so the arm goes limp unless --keep-torque is given.
 
 import argparse
 import math
+import threading
 import time
 from collections import deque
 from datetime import datetime
@@ -95,6 +96,8 @@ def main():
     parser.add_argument('--task', help='instruction (default: the first one the model was trained on)')
     parser.add_argument('--mode', choices=['joint', 'policy'], default='joint')
     parser.add_argument('--replan', type=int, default=4, help='actions executed per sampled chunk')
+    parser.add_argument('--async', dest='async_planning', action='store_true',
+                        help='plan in a background thread while the arm moves (no pauses for planning)')
     parser.add_argument('--temporal-ensemble-coeff', type=float,
                         help='average overlapping actions (0: equal, positive: older, negative: newer)')
     parser.add_argument('--sample-steps', type=int, default=10, help='DDIM steps (training previews use 50)')
@@ -165,62 +168,121 @@ def main():
         return to_frame(observation['wrist'], size), state
 
     args.out.mkdir(parents=True, exist_ok=True)
-    video_path = args.out / f'so101_{datetime.now():%Y%m%d_%H%M%S}.mp4'
+    name = f'so101_{datetime.now():%Y%m%d_%H%M%S}'
+    video_path = args.out / f'{name}.mp4'
     writer = cv2.VideoWriter(str(video_path), cv2.VideoWriter_fourcc(*'mp4v'), args.hz, (2 * size, size))
     frame, state = observe()
-    frames, past = [frame] * K, [pad] * (K - 1)  # start padding, as in training
-    action_chunks = deque()
-    dream_label = 'dream' if coeff is None else 'dream (latest plan)'
+    # Shared between the control loop and (with --async) the planner thread, guarded by `lock`.
+    shared = {'frames': [frame] * K, 'past': [pad] * (K - 1), 'state': state, 'step': 0}  # start padding, as in training
+    plans = deque()  # (first step, relative actions [A, joints], dream frames [F], planning seconds)
+    lock, new_plan, stop = threading.Lock(), threading.Event(), threading.Event()
+
+    def make_plan():
+        """Plan from the latest observation; its actions cover steps first .. first + A - 1."""
+        with lock:
+            frames, past, state, first = list(shared['frames']), list(shared['past']), shared['state'].copy(), shared['step']
+        start = time.perf_counter()
+        deltas, dream = plan(frames, past, state)
+        with lock:
+            plans.append((first, deltas, dream, time.perf_counter() - start))
+        new_plan.set()
+        return first
+
+    def planner():
+        """--async: keep planning while the control loop runs; replan once `--replan` new steps were observed."""
+        last = -args.replan
+        while not stop.is_set():
+            with lock:
+                ready = shared['step'] - last >= args.replan
+            if ready:
+                last = make_plan()
+            else:
+                time.sleep(0.002)
+
+    mode = 'async' if args.async_planning else 'sync'
+    dream_label = 'dream (executed plan)' if coeff is None else 'dream (latest plan)'
     ensemble_description = '' if coeff is None else f' | temporal ensemble coefficient {coeff:g}'
-    print(f'"{prompt}" | {args.mode} mode, {steps} DDIM steps, replan every {args.replan}'
+    print(f'"{prompt}" | {args.mode} mode, {steps} DDIM steps, replan every {args.replan}, {mode} planning'
           f'{ensemble_description}{" | DRY RUN: arm holds still" if args.dry_run else ""}'
           ' | press q in the window or Ctrl+C in the terminal to stop', flush=True)
-    step, period = 0, 1 / args.hz
+    log = {key: [] for key in ('time', 'period', 'plan_age', 'predictions', 'planning', 'state', 'delta')}
+    thread = threading.Thread(target=planner, daemon=True) if args.async_planning else None
+    step, period, last_sync_plan = 0, 1 / args.hz, -args.replan
     try:
+        if thread:
+            thread.start()
+            new_plan.wait()  # the first plan, before the arm moves
+        tick = time.perf_counter()
         while args.max_steps is None or step < args.max_steps:
-            start = time.perf_counter()
-            deltas, dream = plan(frames, past, state)
-            planning = time.perf_counter() - start
-            actions_to_execute = args.replan
-            if args.max_steps is not None:
-                actions_to_execute = min(actions_to_execute, args.max_steps - step)
-            if coeff is not None:
-                while action_chunks and action_chunks[0][0] + len(action_chunks[0][1]) <= step:
-                    action_chunks.popleft()
-                action_chunks.append((step, deltas))
-                deltas = ensemble_actions(action_chunks, step, actions_to_execute, coeff)
-            for k in range(actions_to_execute):
-                start = time.perf_counter()
-                if args.dry_run:
-                    executed = pad  # nothing sent
+            if not thread and step - last_sync_plan >= args.replan:  # sync: the arm waits while planning
+                last_sync_plan = make_plan()
+            with lock:
+                while plans and plans[0][0] + len(plans[0][1]) <= step:
+                    plans.popleft()  # expired: no actions for this step or later
+                covering = [p for p in plans if p[0] <= step]
+                state = shared['state']
+            if not covering:  # (async) no plan reaches this step yet: hold still
+                delta, newest = np.zeros_like(pad), None
+            else:
+                newest = covering[-1]
+                if coeff is None:
+                    delta = newest[1][step - newest[0]]
                 else:
-                    target = state + deltas[k]
-                    target[-1] = np.clip(target[-1], 0, 100)  # gripper range
-                    sent = robot.send_action({f'{joint}.pos': float(v) for joint, v in zip(JOINTS, target)})
-                    executed = np.array([sent[f'{joint}.pos'] for joint in JOINTS], dtype=np.float32) - state
-                time.sleep(max(0.0, period - (time.perf_counter() - start)))
-                frame, state = observe()
-                frames, past = frames[1:] + [frame], past[1:] + [executed]
-                view = cv2.cvtColor(np.concatenate([frame, dream[k]], axis=1), cv2.COLOR_RGB2BGR)
-                writer.write(view)
-                step += 1
-                if not args.no_window:
-                    view = cv2.resize(view, None, fx=2, fy=2, interpolation=cv2.INTER_LINEAR)
-                    for x, text in ((10, 'live'), (2 * size + 10, dream_label)):
-                        cv2.putText(view, text, (x, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 255, 255), 2)
-                    cv2.imshow('Cosmo WAM: live | dream', view)
-                    if cv2.waitKey(1) & 0xFF == ord('q'):
-                        raise KeyboardInterrupt
-            if step % (10 * args.replan) == 0:
-                print(f'step {step}: planning {planning * 1000:.0f} ms, '
-                      f'largest planned joint step {np.abs(deltas[:actions_to_execute]).max():.1f}', flush=True)
+                    delta = ensemble_actions([(p[0], p[1]) for p in covering], step, 1, coeff)[0]
+            if args.dry_run or newest is None:
+                executed = pad if args.dry_run else np.zeros_like(pad)
+            else:
+                target = state + delta
+                target[-1] = np.clip(target[-1], 0, 100)  # gripper range
+                sent = robot.send_action({f'{joint}.pos': float(v) for joint, v in zip(JOINTS, target)})
+                executed = np.array([sent[f'{joint}.pos'] for joint in JOINTS], dtype=np.float32) - state
+            time.sleep(max(0.0, period - (time.perf_counter() - tick)))
+            now = time.perf_counter()
+            frame, state = observe()
+            with lock:
+                shared['frames'] = shared['frames'][1:] + [frame]
+                shared['past'] = shared['past'][1:] + [executed]
+                shared['state'], shared['step'] = state, step + 1
+            # Log: real step period, how old the executed plan is, how many plans were averaged.
+            log['time'].append(now); log['period'].append(now - tick)
+            log['plan_age'].append(step - newest[0] if newest else -1); log['predictions'].append(len(covering))
+            log['planning'].append(newest[3] if newest else np.nan); log['state'].append(state); log['delta'].append(executed)
+            tick = now
+            # Live view next to the frame the executed plan predicted for this moment.
+            j = min(step - newest[0], F - 1) if newest else None
+            dream = newest[2][j] if newest else np.zeros_like(frame)
+            view = cv2.cvtColor(np.concatenate([frame, dream], axis=1), cv2.COLOR_RGB2BGR)
+            writer.write(view)
+            step += 1
+            if not args.no_window:
+                view = cv2.resize(view, None, fx=2, fy=2, interpolation=cv2.INTER_LINEAR)
+                for x, text in ((10, 'live'), (2 * size + 10, dream_label)):
+                    cv2.putText(view, text, (x, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 255, 255), 2)
+                cv2.imshow('Cosmo WAM: live | dream', view)
+                if cv2.waitKey(1) & 0xFF == ord('q'):
+                    raise KeyboardInterrupt
+            if step % 60 == 0:
+                recent = slice(-60, None)
+                periods = np.array(log['period'][recent]) * 1000
+                print(f'step {step}: step period {periods.mean():.0f} ms (max {periods.max():.0f}; target {period * 1000:.0f}) | '
+                      f'planning {np.nanmean(log["planning"][recent]) * 1000:.0f} ms | executed plan age '
+                      f'{np.mean(log["plan_age"][recent]):.1f} steps | plans averaged {np.mean(log["predictions"][recent]):.1f}', flush=True)
     except KeyboardInterrupt:
         print('Stopped')
     finally:
+        stop.set()
+        if thread:
+            thread.join(timeout=5)
         writer.release()
         robot.disconnect()
         cv2.destroyAllWindows()
-        print(f'Saved {step} steps to {video_path.resolve()}')
+        np.savez(args.out / f'{name}_log.npz', **{key: np.asarray(value) for key, value in log.items()},
+                 hz=args.hz, replan=args.replan, async_planning=args.async_planning, sample_steps=steps)
+        if log['period']:
+            periods = np.array(log['period']) * 1000
+            print(f'Step period: mean {periods.mean():.0f} ms, 95th percentile {np.percentile(periods, 95):.0f} ms, '
+                  f'max {periods.max():.0f} ms (target {period * 1000:.0f} ms)')
+        print(f'Saved {step} steps to {video_path.resolve()} (timing log: {name}_log.npz)')
 
 
 if __name__ == '__main__':
