@@ -48,7 +48,7 @@ wam:
     pad_action: [0, 0, 0, 0, 0, 0]  # EXP: hold still (relative actions)
     instruction_embeddings: "data/so101_stack_v3/instruction_embeddings.pt"  # EXP (exp028): 1 instruction
     test_tasks: []  # EXP (exp027): none (single scene); validation = 20% of episodes
-    val_fraction: 0.2  # held-out episodes of every training task
+    val_fraction: 0  # EXP (exp042): all 91 demos train ("val" metrics use training episodes, not held out)
     vae_checkpoint: "runs/exp026_so101_wrist/vae/best.pt"  # EXP (exp030): community VAE (val MSE 0.00087 on this scene)
     init_checkpoint: "runs/exp026_so101_wrist/wam/best.pt"  # EXP (exp030): community-pretrained WAM (12.6k episodes)
     keep_init_stats: true  # EXP (exp030): normalize as exp026
@@ -57,7 +57,7 @@ wam:
     lr: 1.0e-4
     weight_decay: 0.01
     batch_size: 64
-    epochs: 167  # EXP (exp042): ~1.05k steps/epoch, ~175k steps (same steps per training demo as exp031/exp041)
+    epochs: 165  # EXP (exp042): ~1.3k steps/epoch, ~214k steps (same ~2,350 steps per training demo as exp031/exp041)
     max_hours: null  # EXP (exp027)
     seed: 42
     ema_decay: 0.9999  # sampling uses the EMA weights
