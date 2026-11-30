@@ -46,4 +46,8 @@ well the current scene is read; rollouts are slightly worse at 30 steps because 
 
 ## Conclusion and next steps
 
-Decided on the robot: exp031, exp040 and exp041 on the same fixed cube placements.
+**Robot (user, 2026-11-30):** works with **2 DDIM steps** (not with more), the first model that works in the
+current setup (exp031 went 0/10 there, exp040 was bad); success still low, ~20% or less. Offline at 2 vs 10
+steps: plan-to-plan disagreement 1.42 vs 1.76 (exp040 1.49 / 1.75, exp031 1.49 / 1.80), chunk 1.96 vs 2.11.
+Likely: DINO features read the scene robustly on test day, and with a confident model the few-step
+near-mean action is right while more steps add plan-to-plan sampling noise. Next: exp042 (91 demos).

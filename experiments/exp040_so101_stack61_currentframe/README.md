@@ -46,4 +46,6 @@ well the current scene is read.
 
 ## Conclusion and next steps
 
-Decided on the robot: exp031, exp040 and exp041 on the same fixed cube placements.
+**Robot (user, 2026-11-30):** bad, like exp031 in the same session. Feeding the current frame's VAE latent
+directly does not help; DINOv2 features (exp041) do, so the limit is the quality of the visual
+features, not the history compression.
