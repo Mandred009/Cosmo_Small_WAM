@@ -1,6 +1,6 @@
 # exp040: exp031 + uncompressed current frame
 
-**Status:** running
+**Status:** done offline (robot test pending; final checkpoint uploaded privately as Mandred009/cosmo-wam-so101-stack61-currentframe)
 **Date:** 2026-11-29
 **Builds on:** exp031 (fine-tune exp026 on 61 demos; stacks 2/3 and 2/4 on the robot)
 **Code:** main @ f76ab39
@@ -31,8 +31,19 @@ exp031 on the robot, final checkpoint (`last.pt`) as exp031.
 
 ## Results
 
-Pending.
+Offline (final checkpoint, `eval_wam.py`, 36 rollouts / 2,000 windows from the 12 val demos; exp031 in brackets):
+
+| | this run | exp031 |
+| --- | ---: | ---: |
+| val total loss, epoch 160 | 0.627 | 0.626 |
+| rollout pixel MSE, steps 1 / 10 / 30 | 0.0026 / 0.0056 / 0.0093 | 0.0026 / 0.0055 / 0.0091 |
+| policy mode, first action / chunk | 0.263 / 2.135 | 0.262 / 2.113 |
+| joint mode, first action / chunk | 0.255 / 2.193 | 0.250 / 2.159 |
+| repeat last action | 0.523 / 4.926 | |
+
+Offline the change is neutral, as expected: the new input starts at zero and these metrics barely see how
+well the current scene is read.
 
 ## Conclusion and next steps
 
-Pending.
+Decided on the robot: exp031, exp040 and exp041 on the same fixed cube placements.
