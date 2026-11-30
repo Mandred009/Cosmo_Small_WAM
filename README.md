@@ -1,5 +1,7 @@
 # Cosmo: a small world-action model
 
+**Write-up:** [how it works, results, and what did not work](https://mandred009.github.io/Cosmo_Small_WAM/)
+
 A small world-action model (WAM) for robot manipulation, built from scratch in PyTorch and
 trained on a single GPU. One latent diffusion transformer (~52M parameters) on top of a
 convolutional VAE (~41M) jointly predicts the next camera frames, the next robot states
@@ -10,12 +12,12 @@ and a chunk of future actions. The same network works as:
 - or both together.
 
 <p align="center">
-  <img src="assets/libero_policy.gif" width="576" alt="The WAM as a policy: six LIBERO tasks solved in the simulator"><br>
+  <img src="docs/assets/libero_policy.gif" width="576" alt="The WAM as a policy: six LIBERO tasks solved in the simulator"><br>
   <em>As a policy: closed-loop LIBERO episodes, one model for all tasks.</em>
 </p>
 
 <p align="center">
-  <img src="assets/dream_vs_sim.gif" width="448" alt="Left: episode imagined by the WAM; right: the simulator replaying the same actions"><br>
+  <img src="docs/assets/dream_vs_sim.gif" width="448" alt="Left: episode imagined by the WAM; right: the simulator replaying the same actions"><br>
   <em>As a world model: the WAM imagines a whole episode (left) while the simulator replays its actions (right).</em>
 </p>
 

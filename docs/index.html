@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cosmo: a small world-action model</title>
+<meta name="description" content="A 51M-parameter diffusion transformer that imagines future camera frames and controls a robot arm, built from scratch: design, results on LIBERO and a real SO-101, and what did not work.">
+<style>
+  :root {
+    --bg: #fbfaf8; --fg: #1d1d1f; --muted: #5b5b63; --rule: #e3e1dc; --card: #f2f0ec;
+    --accent: #2f5bd3; --accent-soft: #e6ecfb; --code: #f0eee9;
+    --box-obs: #e8f1e6; --box-act: #fbe9df; --box-state: #efe6f6; --box-core: #e6ecfb; --stroke: #8a8a93;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #141416; --fg: #ececf0; --muted: #a2a2ad; --rule: #2c2c31; --card: #1d1d21;
+      --accent: #8aa8ff; --accent-soft: #1f2740; --code: #232328;
+      --box-obs: #1f3020; --box-act: #3a2619; --box-state: #2c2238; --box-core: #1f2740; --stroke: #6d6d78;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #141416; --fg: #ececf0; --muted: #a2a2ad; --rule: #2c2c31; --card: #1d1d21;
+    --accent: #8aa8ff; --accent-soft: #1f2740; --code: #232328;
+    --box-obs: #1f3020; --box-act: #3a2619; --box-state: #2c2238; --box-core: #1f2740; --stroke: #6d6d78;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+         font: 17px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 48px 16px 80px; }
+  header h1 { font-size: 2.1rem; line-height: 1.2; margin: 0 0 12px; letter-spacing: -0.01em; }
+  .sub { color: var(--muted); font-size: 1.1rem; margin: 0 0 20px; }
+  .links a { display: inline-block; margin: 0 10px 8px 0; padding: 6px 12px; border: 1px solid var(--rule);
+             border-radius: 999px; color: var(--fg); text-decoration: none; font-size: 0.92rem; }
+  .links a:hover { border-color: var(--accent); color: var(--accent); }
+  h2 { font-size: 1.45rem; margin: 48px 0 12px; padding-top: 8px; border-top: 1px solid var(--rule); }
+  h3 { font-size: 1.12rem; margin: 28px 0 8px; }
+  p, li { color: var(--fg); }
+  a { color: var(--accent); }
+  .tldr { background: var(--accent-soft); border-radius: 12px; padding: 16px 20px; margin: 24px 0; }
+  .tldr ul { margin: 6px 0 0; padding-left: 20px; }
+  figure { margin: 28px 0; }
+  figure img, figure svg { width: 100%; height: auto; border-radius: 10px; display: block; }
+  figcaption { color: var(--muted); font-size: 0.9rem; margin-top: 8px; text-align: center; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 620px) { .two { grid-template-columns: 1fr; } header h1 { font-size: 1.7rem; } }
+  table { width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 0.95rem; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--rule); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .wrap { overflow-x: auto; }
+  .diagram { overflow-x: auto; }
+  @media (max-width: 620px) { .diagram svg { min-width: 620px; } }
+  code { background: var(--code); padding: 1px 6px; border-radius: 5px; font-size: 0.9em; }
+  .lesson { background: var(--card); border-radius: 12px; padding: 14px 18px; margin: 14px 0; }
+  .lesson h3 { margin-top: 2px; }
+  .lesson p { margin: 6px 0; }
+  footer { margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule); color: var(--muted); font-size: 0.9rem; }
+  svg text { font-family: inherit; fill: var(--fg); }
+  svg .muted { fill: var(--muted); }
+  svg .obs { fill: var(--box-obs); } svg .act { fill: var(--box-act); } svg .st { fill: var(--box-state); } svg .core { fill: var(--box-core); }
+  svg rect { stroke: var(--stroke); stroke-width: 1; }
+  svg path, svg line { stroke: var(--stroke); stroke-width: 1.4; fill: none; }
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1>Cosmo: a small world-action model that imagines and acts</h1>
+  <p class="sub">One 51M-parameter diffusion transformer that predicts future camera frames <em>and</em> controls a robot arm,
+  built from scratch in PyTorch and trained on a single GPU. What I built, what worked, and, more usefully, what did not.</p>
+  <div class="links">
+    <a href="https://github.com/Mandred009/Cosmo_Small_WAM">Code (GitHub)</a>
+    <a href="https://github.com/Mandred009/Cosmo_Small_WAM/tree/exp">All experiments (exp branch)</a>
+  </div>
+</header>
+
+<div class="tldr">
+  <strong>In short</strong>
+  <ul>
+    <li>A <strong>world-action model</strong>: given the last few camera frames, the robot state and an instruction, one network generates the next frames, the next robot states and the next actions together.</li>
+    <li><strong>81.4% success</strong> over 36 LIBERO simulation tasks with a single model.</li>
+    <li>On a <strong>real SO-101 arm with only a wrist camera</strong>: pretrained on 12.6k public LeRobot episodes, fine-tuned on 61 of my demonstrations, it <strong>stacks a cube in about half of the attempts</strong> (2/3 and 2/4 in two sessions), while showing what it expects to see.</li>
+    <li>Every design decision comes from one of <strong>~40 documented experiments</strong>, failures included.</li>
+  </ul>
+</div>
+
+<figure>
+  <img src="assets/libero_policy.gif" alt="Six LIBERO tasks solved in closed loop by one model" loading="lazy">
+  <figcaption>As a policy: closed-loop LIBERO episodes, one model for all tasks.</figcaption>
+</figure>
+<figure>
+  <img src="assets/dream_vs_sim.gif" alt="Left: an episode imagined by the model; right: the simulator replaying the same actions" loading="lazy">
+  <figcaption>As a world model: the model imagines a whole episode (left) while the simulator replays its actions (right).</figcaption>
+</figure>
+
+<h2>Why a world-action model?</h2>
+<p>Most robot policies map an observation straight to an action. A world model goes a step further and learns how the scene will
+<em>change</em>. A world-action model does both in one network. The appeal: the network has to understand dynamics, its imagination
+can be inspected (you can literally watch what it expects), and the same model can later be used for planning or to generate
+synthetic data. Large labs build these on top of huge pretrained video models. I wanted to understand every piece, so I built a
+small one from scratch, small enough to train and study on one consumer GPU.</p>
+
+<h2>The model</h2>
+<figure>
+<div class="diagram"><svg viewBox="0 0 760 360" role="img" aria-label="Architecture: history frames, state, past actions and instruction condition a diffusion transformer that denoises future frames, states and actions">
+  <!-- inputs -->
+  <text x="20" y="24" class="muted" font-size="13">inputs</text>
+  <rect class="obs" x="20" y="36" width="150" height="52" rx="8"/><text x="32" y="58" font-size="14">last 8 wrist frames</text><text x="32" y="77" class="muted" font-size="12">VAE → 16×16 latents</text>
+  <rect class="obs" x="20" y="100" width="150" height="40" rx="8"/><text x="32" y="125" font-size="14">instruction (Qwen)</text>
+  <rect class="obs" x="20" y="152" width="150" height="40" rx="8"/><text x="32" y="177" font-size="14">robot state</text>
+  <rect class="obs" x="20" y="204" width="150" height="40" rx="8"/><text x="32" y="229" font-size="14">past 7 actions</text>
+  <rect class="obs" x="20" y="256" width="150" height="40" rx="8"/><text x="32" y="281" font-size="14">2 noise levels</text>
+  <!-- noisy targets -->
+  <text x="20" y="326" class="muted" font-size="12">noisy targets: future frames, states, actions</text>
+  <!-- core -->
+  <rect class="core" x="250" y="36" width="260" height="260" rx="12"/>
+  <text x="380" y="62" text-anchor="middle" font-size="15" font-weight="600">diffusion transformer</text>
+  <text x="380" y="82" text-anchor="middle" class="muted" font-size="12">10 blocks, adaLN-Zero, 51M params</text>
+  <rect class="obs" x="270" y="104" width="220" height="34" rx="6"/><text x="380" y="126" text-anchor="middle" font-size="13">64 frame tokens (future + history)</text>
+  <rect class="act" x="270" y="146" width="220" height="34" rx="6"/><text x="380" y="168" text-anchor="middle" font-size="13">8 action tokens</text>
+  <rect class="st" x="270" y="188" width="220" height="34" rx="6"/><text x="380" y="210" text-anchor="middle" font-size="13">8 state tokens</text>
+  <text x="380" y="252" text-anchor="middle" class="muted" font-size="12">conditioning vector modulates every block:</text>
+  <text x="380" y="270" text-anchor="middle" class="muted" font-size="12">noise levels + instruction + state + past actions</text>
+  <!-- arrows in -->
+  <path d="M170 62 C 210 62, 220 121, 270 121"/>
+  <path d="M170 120 C 215 120, 225 262, 250 262"/>
+  <path d="M170 172 C 215 172, 225 262, 250 262"/>
+  <path d="M170 224 C 215 224, 225 262, 250 262"/>
+  <path d="M170 276 C 215 276, 225 262, 250 262"/>
+  <!-- outputs -->
+  <text x="590" y="24" class="muted" font-size="13">outputs</text>
+  <rect class="obs" x="590" y="70" width="150" height="52" rx="8"/><text x="602" y="92" font-size="14">next 8 frames</text><text x="602" y="111" class="muted" font-size="12">VAE decoder → dream</text>
+  <rect class="act" x="590" y="140" width="150" height="46" rx="8"/><text x="602" y="160" font-size="14">next 8 actions</text><text x="602" y="177" class="muted" font-size="12">→ robot</text>
+  <rect class="st" x="590" y="204" width="150" height="46" rx="8"/><text x="602" y="224" font-size="14">next 8 states</text><text x="602" y="241" class="muted" font-size="12">predicted dynamics</text>
+  <path d="M490 121 L 590 96"/><path d="M490 163 L 590 163"/><path d="M490 205 L 590 227"/>
+</svg></div>
+<figcaption>One network, three outputs. Frames and actions have separate noise levels, so the same model works as a world model, a policy, or both.</figcaption>
+</figure>
+
+<p><strong>Latent space.</strong> A convolutional VAE (41M parameters) compresses each 256×256 frame into a 16×16 latent grid. The
+transformer works on these latents, which keeps sequences short enough for one GPU.</p>
+<p><strong>One sequence, three kinds of tokens.</strong> The noisy future frames (8 of them, stacked as channels) and the encoded
+history become 64 patch tokens. The 8 future actions and 8 future robot states get their own tokens. All tokens attend to each
+other in a DiT with adaLN-Zero conditioning: the noise levels, instruction, current state and past actions form one vector that sets
+each block's scale, shift and gate.</p>
+<p><strong>Three uses from two noise levels.</strong> Frames/states and actions are noised independently (an idea from Unified World
+Models). With clean actions the network is a <em>world model</em> (what happens if I do this?). With frames held at pure noise it is a
+<em>policy</em> (what should I do?). With one shared level it generates everything <em>jointly</em>, which is how it runs on the robot.
+In training, a quarter of the samples are forced into each of the first two cases.</p>
+<p><strong>Training details that mattered</strong> (each backed by an experiment):</p>
+<ul>
+  <li><strong>v-prediction</strong> instead of noise prediction: noise prediction blew up when the model fed on its own frames.</li>
+  <li><strong>Noisy, partly dropped history</strong> in training (GameNGen / DIAMOND style), so the model tolerates its own imperfect frames.</li>
+  <li><strong>8-frame chunks</strong> generated at once: drift over long imagined rollouts roughly halved.</li>
+  <li><strong>Start padding</strong>: windows that begin before the first frame, so a still robot at the start is not out of distribution.</li>
+  <li><strong>EMA weights</strong> for sampling and deterministic DDIM sampling.</li>
+</ul>
+
+<h2>Results</h2>
+<h3>LIBERO (simulation)</h3>
+<div class="wrap"><table>
+  <tr><th>Setting</th><th>Result</th></tr>
+  <tr><td>Policy, 36 training tasks × 50 episodes (openpi protocol)</td><td class="num"><strong>81.4%</strong></td></tr>
+  <tr><td>&nbsp;&nbsp;spatial / goal / long-horizon / object</td><td class="num">84 / 89 / 58 / 94%</td></tr>
+  <tr><td>World model: imagined 100-step rollouts vs the simulator</td><td>beats copying the last frame at every step</td></tr>
+  <tr><td>Held-out tasks (instructions never trained on)</td><td class="num">0%</td></tr>
+</table></div>
+<p>For a 51M model trained from scratch on one GPU that is solid, but not state of the art: large pretrained models reach the high 90s
+on LIBERO. The 0% on held-out instructions is honest too. One pooled instruction embedding over 36 tasks acts as a task ID, not as language.</p>
+
+<h3>A real SO-101 arm with only a wrist camera</h3>
+<p>The low-cost SO-101 arm I had came with a single wrist camera, a hard setup: the view moves with the arm, so even "nothing happens"
+looks different every frame. I pretrained on 236 public SO-100/101 wrist-camera datasets (12.6k episodes, 3.1M frames) from the LeRobot
+community, then fine-tuned on 61 of my own teleoperated cube-stacking demonstrations.</p>
+<figure>
+  <img src="assets/so101_dream.png" alt="Top row: real wrist-camera frames; bottom row: the model's imagined frames over 30 steps" loading="lazy">
+  <figcaption>Held-out demonstration. Top: real wrist camera at steps 1, 5, 10, 20 and 30. Bottom: what the model imagines, rolling out
+  on its own predictions. The tray, both cubes and the gripper stay in place; detail blurs as the horizon grows.</figcaption>
+</figure>
+<div class="wrap"><table>
+  <tr><th>SO-101 (held-out demos unless noted)</th><th>Result</th></tr>
+  <tr><td><strong>Closed loop on the real robot</strong> (temporal ensembling)</td><td class="num"><strong>stacks in 2/3 and 2/4 attempts</strong></td></tr>
+  <tr><td>Robot state rolled out 30 steps from its own predictions</td><td>~150× more accurate than holding still</td></tr>
+  <tr><td>Imagined frames, 30 steps</td><td>pixel error 2.4× below copying the last frame</td></tr>
+</table></div>
+<p>The robot runs a simple loop: encode the last 8 wrist frames, sample 8 actions and 8 imagined frames, execute 4 actions at 15 Hz while
+showing the live view next to the dream, and replan. Averaging overlapping plans (temporal ensembling, as in ACT) was what turned
+"picks up cubes" into "stacks them".</p>
+
+<h2>What I learned (the useful part)</h2>
+
+<div class="lesson">
+  <h3>1. A validation leak inflated one result 27×</h3>
+  <p>One public dataset I trained on turned out to be 100 demonstrations × 5 color-recolored copies. A random episode split put a copy
+  of every "held-out" demonstration in training, so the policy looked 27× better than a simple baseline. Measuring how close each
+  held-out trajectory was to its nearest training trajectory (exactly zero) exposed it. On genuinely new demonstrations the gain was ~2×.
+  Since then, augmented copies are split by source demonstration, and I retracted the claim everywhere it appeared.</p>
+</div>
+
+<div class="lesson">
+  <h3>2. Offline metrics predicted the robot badly</h3>
+  <p>Several changes looked better on held-out demonstrations and were worse on the robot: more demonstrations without longer training,
+  fewer diffusion steps (3 steps: stable dreams, but "average" actions that land between two grasps), and a from-scratch model with the
+  sharpest imagined frames I had. A working LIBERO policy (81%) had the same offline profile as the struggling robot ones. Action
+  error against one human demonstration penalizes perfectly valid alternatives. The lesson: test on the robot early, with a fixed
+  protocol, and change one thing at a time.</p>
+</div>
+
+<div class="lesson">
+  <h3>3. Pretraining beat training from scratch, on the robot</h3>
+  <p>Models trained from scratch on my one scene produced the sharpest dreams offline but fell apart on test day, dreams included. The
+  community-pretrained, fine-tuned model was robust. Held-out demonstrations come from the same recording sessions (same light,
+  same camera), so they do not test robustness. Pretraining on hundreds of setups does.</p>
+</div>
+
+<div class="lesson">
+  <h3>4. Lower loss is not a better policy</h3>
+  <p>Putting the state and past actions in the sequence as tokens lowered every validation loss on LIBERO and dropped success from
+  81.4% to 70.6%. That fits the known <em>copycat</em> problem: the model leans on recent motion, which predicts demonstrations well,
+  instead of reading the scene, and in closed loop its own past mistakes keep propagating.</p>
+</div>
+
+<div class="lesson">
+  <h3>5. The imagination is not yet stable enough to lean on</h3>
+  <p>Two plans made four steps apart disagree about the same future actions almost as much as they disagree with the demonstration.
+  Making actions depend <em>more</em> on the imagined frames (imagine first, then infer actions) made things worse. A world model has to
+  be stable before planning with it pays off, which is where a bigger pretrained video prior comes in.</p>
+</div>
+
+<h2>Limitations and what is next</h2>
+<ul>
+  <li>Robot success is about half of the attempts on one task and one scene: a working prototype, not a reliable product.</li>
+  <li>Imagined frames drift and blur beyond ~20-50 steps; language does not generalize to new instructions.</li>
+  <li>Next: building on a large pretrained video model (in the spirit of NVIDIA's Cosmos Policy), plan consistency through per-step noise
+  levels, and value-based best-of-N planning, so the imagination actually chooses the actions.</li>
+</ul>
+
+<footer>
+  <p>Builds on ideas from DiT, latent diffusion, v-prediction, GameNGen, DIAMOND, Unified World Models, Diffusion Policy and ACT, with data
+  from LIBERO, openpi and the LeRobot community. Code and the full experiment log (with configs and write-ups for every experiment)
+  are on <a href="https://github.com/Mandred009/Cosmo_Small_WAM">GitHub</a> under the MIT license.</p>
+</footer>
+</main>
+</body>
+</html>
