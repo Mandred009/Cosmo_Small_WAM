@@ -58,7 +58,7 @@ wam:
       - pick_up_the_ketchup_and_place_it_in_the_basket
       - pick_up_the_black_bowl_on_the_ramekin_and_place_it_on_the_plate
       - put_both_moka_pots_on_the_stove
-    val_fraction: 0.2  # held-out episodes of every training task
+    val_fraction: 0.2  # held-out episodes of every training task; 0: train on all (val metrics then use training episodes)
     vae_checkpoint: "runs/vae/best.pt"
     init_checkpoint: null  # fine-tune from this WAM checkpoint
     keep_init_stats: false  # fine-tune: normalize with the init checkpoint's statistics instead of this data's

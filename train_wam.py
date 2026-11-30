@@ -383,6 +383,9 @@ def main():
 
     # Data: split by episode, encode to latents, cut into windows.
     train_files, val_files, test_files = split_files(settings, seed)
+    if not val_files:  # val_fraction 0: every episode trains; metrics are then monitored on training episodes
+        val_files = train_files[::10]
+        print('val_fraction is 0: training on all episodes; "val" metrics use a sample of training episodes (not held out)', flush=True)
     instructions = torch.load(settings['instruction_embeddings'], weights_only=False)['embeddings']
     model_config['text_dim'] = next(iter(instructions.values())).shape[0]
     dino = DinoEncoder(model_config['dino_model'], device) if model_config.get('dino_model') else None
