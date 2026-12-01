@@ -1,6 +1,6 @@
 # exp042: exp041 (DINOv2 input) on all 91 demonstrations, ~175k steps
 
-**Status:** running
+**Status:** done; **robot: ~50% success** (best model so far; uploaded privately as Mandred009/cosmo-wam-so101-stack91-dino)
 **Date:** 2026-11-30
 **Builds on:** exp041 (DINOv2 input, 61 demos), exp037 (91 demos, ~175k steps)
 **Code:** main @ 1634e0f
@@ -31,8 +31,18 @@ more demonstrations should now help: train the exp041 recipe on all 91 demos.
 
 ## Results
 
-Pending.
+Training on all 91 demos (no held-out data): final "val" metrics on training episodes, policy chunk MSE 0.11
+(repeat-last 4.83), so they show fit, not generalization.
+
+**Robot (user, 2026-12-01): ~50% success** with `--sample-steps 2` (joint mode, replan 4), in the setup where
+exp031 went 0/10 and exp041 (same recipe, 61 demos) reached ~20% or less. **Temporal ensembling makes it worse**
+here.
 
 ## Conclusion and next steps
 
-Pending.
+- With DINOv2 features, more demonstrations finally help (61 -> 91: ~20% -> ~50%); without them they did not
+  (exp036/037).
+- Temporal ensembling helped when plans were noisy (10 DDIM steps, weaker scene reading); with a consistent
+  policy (DINOv2 + 2 steps) averaging in a plan made from a 4-step-old frame (weighted towards the older plan at
+  coefficient +0.01) only adds lag. Robot setting: 2 DDIM steps, no ensembling.
+- Candidate next step: the same recipe on the 100M community model (exp038).
