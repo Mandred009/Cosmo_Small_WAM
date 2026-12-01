@@ -1,6 +1,6 @@
 # exp038: 100M community pretraining (SO-100/101 wrist camera)
 
-**Status:** running
+**Status:** done (19 epochs, 48 h budget; base for exp043)
 **Date:** 2026-11-29
 **Builds on:** exp026 (50.9M, same data)
 
@@ -33,8 +33,23 @@ stacking demos with the exp031 recipe and test on the robot.
 
 ## Results
 
-Pending.
+19 epochs in the 48 h budget (shared with other runs for most of it). `best.pt` = epoch 19.
+
+| | exp026 (51M), epoch 19 | **exp038 (100M), epoch 19** |
+| --- | ---: | ---: |
+| val frame v-loss (held-out episodes) | 0.402 | **0.345** |
+| val total loss | 0.824 | **0.787** |
+| test frame v-loss (10 unseen datasets) | 0.491 | **0.440** |
+| test total loss | 0.797 | **0.756** |
+| val policy action MSE (raw) | 8.75 (best 7.89) | 8.00 |
+| test policy action MSE (raw) | 9.83 | 9.80 |
+
+exp038 passed exp026's best frame loss after 2 epochs. On the unseen datasets the frame loss levels off at
+~0.44 from epoch 3 on (exp026: ~0.49).
 
 ## Conclusion and next steps
 
-Pending.
+Doubling the model improves the world model ~10-14% on held-out episodes and on unseen datasets: exp026 was
+capacity-limited, as its train ≈ val plateau suggested. The policy error barely changes (it is dominated by
+dataset-level differences in how the community data was teleoperated). Used as the base for exp043 (exp042's
+DINOv2 recipe on 91 demos).

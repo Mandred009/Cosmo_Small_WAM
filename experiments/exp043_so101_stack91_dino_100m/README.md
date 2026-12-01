@@ -1,6 +1,6 @@
 # exp043: exp042 (DINOv2, all 91 demos) on the 100M community model (exp038)
 
-**Status:** queued (starts when exp038 ends)
+**Status:** running (from exp038 best.pt, epoch 19)
 **Date:** 2026-12-01
 **Builds on:** exp042 (robot ~50%, the final public model), exp038 (100M pretraining)
 
