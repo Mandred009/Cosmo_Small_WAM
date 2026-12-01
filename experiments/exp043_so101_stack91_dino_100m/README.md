@@ -14,7 +14,7 @@ datasets (frame loss ~0.44 vs ~0.49). Does the bigger base help on the robot?
 
 - Model 768 wide, 12 heads, 9 blocks (102M + DINOv2 projection), initialized from exp038 `best.pt`.
 - Everything else as exp042: DINOv2-small input, all 91 demos, keep_init_stats, 165 epochs (~214k steps), final checkpoint;
-  robot with 2 DDIM steps, no temporal ensembling.
+  robot with 10 DDIM steps, replan 4, no temporal ensembling (exp042's working setting).
 
 ## Results
 
