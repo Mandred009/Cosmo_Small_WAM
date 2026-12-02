@@ -1,6 +1,6 @@
 # exp043: exp042 (DINOv2, all 91 demos) on the 100M community model (exp038)
 
-**Status:** running (from exp038 best.pt, epoch 19)
+**Status:** done; robot test pending (uploaded privately as Mandred009/cosmo-wam-so101-stack91-dino-100m)
 **Date:** 2026-12-01
 **Builds on:** exp042 (robot ~50%, the final public model), exp038 (100M pretraining)
 
@@ -18,4 +18,13 @@ datasets (frame loss ~0.44 vs ~0.49). Does the bigger base help on the robot?
 
 ## Results
 
-Pending.
+Trained on all 91 demos, so the offline numbers are on training episodes (fit, not generalization); exp042 in brackets:
+
+| | exp043 (100M) | exp042 (51M) |
+| --- | ---: | ---: |
+| rollout pixel MSE, steps 1 / 10 / 30 | 0.0026 / 0.0047 / 0.0088 | 0.0026 / 0.0053 / 0.0098 |
+| rollout state MSE at 30 steps | 2.81 | 2.98 |
+| policy mode, first action / chunk | 0.033 / 0.080 | 0.046 / 0.111 |
+| repeat last action | 0.533 / 4.835 | |
+
+Fits the demonstrations ~30% more tightly and imagines them ~10% better. The robot comparison with exp042 decides.
