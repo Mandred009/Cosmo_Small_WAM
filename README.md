@@ -29,7 +29,6 @@ and a chunk of future actions. The same network works as:
 | --- | --- |
 | Policy, 36 tasks × 50 episodes | **81.4% success** (spatial 84%, goal 89%, long-horizon 58%, object 94%) |
 | World model, imagined 100-step rollouts vs the simulator | mean pixel error 0.002-0.006; beats copying the last frame |
-| Held-out tasks (unseen instructions) | 0%: skills transfer, new instructions do not |
 
 **Real SO-101 arm, wrist camera only.** The final model,
 [`Mandred009/cosmo-wam-so101-stack91-dino`](https://huggingface.co/Mandred009/cosmo-wam-so101-stack91-dino),
@@ -58,6 +57,7 @@ What got it there, each found on the robot:
 - **Offline metrics were a poor guide:** action error on held-out demonstrations barely separated
   models that behaved very differently on the robot.
 
+
 Doubling the community-pretrained model to 100M parameters improves the world model ~10-14%,
 also on datasets it never saw.
 
@@ -70,19 +70,23 @@ on the [`exp` branch](../../tree/exp) (43 experiments), including the ones that 
 
 ## Setup
 
-Python 3.11, from the repository root:
+For WAM training, data conversion, and SO-101 rollouts, use Python 3.12. From the repository root:
 
 ```bash
-uv venv --python 3.11 .venv
-uv pip install --python .venv/bin/python -r requirements.txt
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python --torch-backend=auto -r requirements.txt
 ```
 
-For the LIBERO simulator (evaluation only), clone LIBERO and put the checkout on the venv's
-path. Its top-level `libero/` folder has no `__init__.py`, so an editable install is not importable:
+This installs the SO-101 motor driver, the DINOv2 dependencies, and the live preview. For a
+private Hub model or dataset, sign in with `.venv/bin/hf auth login`.
+
+For LIBERO evaluation, create a Python 3.11 environment and add the LIBERO checkout to its import path:
 
 ```bash
-git clone https://github.com/Lifelong-Robot-Learning/LIBERO.git /path/to/LIBERO
-echo /path/to/LIBERO > .venv/lib/python3.11/site-packages/libero_checkout.pth
+uv venv --python 3.11 .venv-libero
+uv pip install --python .venv-libero/bin/python --torch-backend=auto -r requirements-libero.txt
+git clone https://github.com/Lifelong-Robot-Learning/LIBERO.git .venv-libero/LIBERO
+realpath .venv-libero/LIBERO > .venv-libero/lib/python3.11/site-packages/libero_checkout.pth
 ```
 
 Headless rendering uses EGL (`MUJOCO_GL=egl`, set by the scripts).
@@ -122,15 +126,15 @@ Headless rendering uses EGL (`MUJOCO_GL=egl`, set by the scripts).
 ## LIBERO workflow
 
 ```bash
-.venv/bin/python convert_libero.py --list-tasks
-seq 0 39 | xargs -P 10 -I{} .venv/bin/python convert_libero.py --task {}   # all 40 tasks -> data/libero_demos
-HF_HUB_OFFLINE=1 .venv/bin/python embed_instructions.py data/libero_demos
-.venv/bin/python train_vae.py --config config.yaml     # ~3.5 h on an RTX 3090
-.venv/bin/python train_wam.py --config config.yaml     # ~12 h
-.venv/bin/python eval_wam.py runs/<run>                 # offline rollouts and action error
-.venv/bin/python eval_sim.py runs/<run> --task put_the_bowl_on_the_plate
-.venv/bin/python benchmark_sim.py runs/<run>            # 36 tasks × 50 episodes, ~3 h
-.venv/bin/python eval_dream.py runs/<run> --task put_the_bowl_on_the_plate --replan 8
+.venv-libero/bin/python convert_libero.py --list-tasks
+seq 0 39 | xargs -P 10 -I{} .venv-libero/bin/python convert_libero.py --task {}   # all 40 tasks -> data/libero_demos
+.venv-libero/bin/python embed_instructions.py data/libero_demos
+.venv-libero/bin/python train_vae.py --config config.yaml     # ~3.5 h on an RTX 3090
+.venv-libero/bin/python train_wam.py --config config.yaml     # ~12 h
+.venv-libero/bin/python eval_wam.py runs/<run>                 # offline rollouts and action error
+.venv-libero/bin/python eval_sim.py runs/<run> --task put_the_bowl_on_the_plate
+.venv-libero/bin/python benchmark_sim.py runs/<run>            # 36 tasks × 50 episodes, ~3 h
+.venv-libero/bin/python eval_dream.py runs/<run> --task put_the_bowl_on_the_plate --replan 8
 ```
 
 `eval_*` and `benchmark_sim.py` expect the WAM checkpoint at `<run>/wam/best.pt`; set
@@ -139,10 +143,10 @@ HF_HUB_OFFLINE=1 .venv/bin/python embed_instructions.py data/libero_demos
 ## SO-100/101 wrist-camera workflow
 
 ```bash
-huggingface-cli login                                  # downloads need a (free) Hugging Face token
+.venv/bin/hf auth login                                # downloads need a (free) Hugging Face token
 .venv/bin/python download_wrist_data.py                # 236 datasets, ~12.8k episodes -> data/raw/community_v3
 .venv/bin/python convert_lerobot.py data/raw/community_v3 --list data/raw/community_v3/wrist_datasets.json
-HF_HUB_OFFLINE=1 .venv/bin/python embed_instructions.py data/so101_wrist
+.venv/bin/python embed_instructions.py data/so101_wrist
 ```
 
 Then copy `config.yaml` and set, in both sections, `data_dir: data/so101_wrist` and
@@ -154,7 +158,7 @@ Then copy `config.yaml` and set, in both sections, `data_dir: data/so101_wrist` 
 
 ```bash
 .venv/bin/python convert_lerobot.py /path/to/my_dataset --camera observation.images.wrist --out data/my_robot
-HF_HUB_OFFLINE=1 .venv/bin/python embed_instructions.py data/my_robot
+.venv/bin/python embed_instructions.py data/my_robot
 ```
 
 Use the same settings with `data_dir: data/my_robot` and `test_tasks: []`. The final robot model
@@ -175,11 +179,10 @@ demonstration lands in training (`split_like_wam: true` does the same for the VA
 ## Real robot
 
 Export a trained run (`export_model.py <run> <folder>`, optionally upload the folder to the
-Hugging Face Hub) and run it on an arm in a LeRobot environment (`pip install lerobot`,
-Python ≥ 3.12):
+Hugging Face Hub) and run it on an arm with the Python 3.12 environment from Setup.
 
 ```bash
-python run_so101.py <folder or hub repo> --port /dev/ttyACM0 --camera 0 \
+.venv/bin/python run_so101.py path/to/exported/model --port /dev/ttyACM0 --camera 0 \
     --robot-id my_follower --task "<instruction>" --dry-run
 ```
 
@@ -190,7 +193,7 @@ still; remove it to let the model move the arm. Planning (joint mode, 10 DDIM st
 final model use these defaults (`--sample-steps 10 --replan 4`):
 
 ```bash
-python run_so101.py Mandred009/cosmo-wam-so101-stack91-dino --port /dev/ttyACM0 --camera 0 --robot-id my_follower
+.venv/bin/python run_so101.py Mandred009/cosmo-wam-so101-stack91-dino --port /dev/ttyACM0 --camera 0 --robot-id my_follower
 ```
 
 `--temporal-ensemble-coeff 0.01` blends predictions from overlapping chunks for each control
@@ -219,6 +222,8 @@ Each episode is an `episode_*.npz` with T transitions:
 - On the real robot: about half of the attempts succeed, for one task in one scene. Small policies
   trained on tens of demonstrations are sensitive to placement and setup; consecutive plans still
   disagree more than they should.
+- Also seems like the robot is camera shy as it failed more when I was trying to record it with my phone :)
+- Its also strange some checkpoints were working very well with temporal ensembling and other not that great.
 
 ## Experiments
 

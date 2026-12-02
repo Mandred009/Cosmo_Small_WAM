@@ -11,9 +11,8 @@ The window shows the live view (left) and the frame the model predicted for the 
 (right). Press q in the window or Ctrl+C in the terminal to stop. Every run is saved as a
 side-by-side MP4 in --out.
 
-Needs a LeRobot environment (pip install lerobot; Python >= 3.12) with this repository on
-the path. The model is a Hugging Face repo, a folder with wam.pt + vae.pt (export_model.py)
-or a train_wam.py run folder.
+Install requirements.txt in a Python 3.12 environment. The model is a Hugging Face repo,
+a folder with wam.pt + vae.pt (export_model.py), or a train_wam.py run folder.
 
     python run_so101.py <hub repo or folder> --port /dev/ttyACM0 --camera 0 \\
         --robot-id my_follower --task "Pick up one cube and stack it on top of the other cube"
@@ -178,8 +177,18 @@ def main():
     print(f'"{prompt}" | {args.mode} mode, {steps} DDIM steps, replan every {args.replan}'
           f'{ensemble_description}{" | DRY RUN: arm holds still" if args.dry_run else ""}'
           ' | press q in the window or Ctrl+C in the terminal to stop', flush=True)
+    opencv_window = not args.no_window and (
+        not hasattr(cv2, 'currentUIFramework') or bool(cv2.currentUIFramework())
+    )
+    pygame = None
     step, period = 0, 1 / args.hz
     try:
+        if not args.no_window and not opencv_window:
+            import pygame
+
+            pygame.display.init()
+            window = pygame.display.set_mode((4 * size, 2 * size))
+            pygame.display.set_caption('Cosmo WAM: live | dream')
         while args.max_steps is None or step < args.max_steps:
             start = time.perf_counter()
             deltas, dream = plan(frames, past, state)
@@ -211,8 +220,18 @@ def main():
                     view = cv2.resize(view, None, fx=2, fy=2, interpolation=cv2.INTER_LINEAR)
                     for x, text in ((10, 'live'), (2 * size + 10, dream_label)):
                         cv2.putText(view, text, (x, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 255, 255), 2)
-                    cv2.imshow('Cosmo WAM: live | dream', view)
-                    if cv2.waitKey(1) & 0xFF == ord('q'):
+                    if opencv_window:
+                        cv2.imshow('Cosmo WAM: live | dream', view)
+                        stop = cv2.waitKey(1) & 0xFF == ord('q')
+                    else:
+                        rgb = cv2.cvtColor(view, cv2.COLOR_BGR2RGB).swapaxes(0, 1)
+                        window.blit(pygame.surfarray.make_surface(rgb), (0, 0))
+                        pygame.display.flip()
+                        stop = any(
+                            event.type == pygame.QUIT or (event.type == pygame.KEYDOWN and event.key == pygame.K_q)
+                            for event in pygame.event.get()
+                        )
+                    if stop:
                         raise KeyboardInterrupt
             if step % (10 * args.replan) == 0:
                 print(f'step {step}: planning {planning * 1000:.0f} ms, '
@@ -222,7 +241,10 @@ def main():
     finally:
         writer.release()
         robot.disconnect()
-        cv2.destroyAllWindows()
+        if opencv_window:
+            cv2.destroyAllWindows()
+        if pygame is not None:
+            pygame.display.quit()
         print(f'Saved {step} steps to {video_path.resolve()}')
 
 

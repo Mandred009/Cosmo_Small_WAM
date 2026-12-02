@@ -69,7 +69,7 @@ class PositionEncoding(nn.Module):
 
 
 class PatchEmbedding(nn.Module):
-    """[B, C, H, W] latent grid -> [B, (H/p)*(W/p), d_model] tokens (non-overlapping p×p patches)."""
+    """[B, C, H, W] latent grid -> [B, (H/p)*(W/p), d_model] tokens (non-overlapping pxp patches)."""
     def __init__(self, in_channels: int, d_model: int, patch_size: int = 2):
         super().__init__()
         self.proj = nn.Conv2d(in_channels, d_model, kernel_size=patch_size, stride=patch_size)
@@ -207,15 +207,19 @@ class WAMDiT(nn.Module):
         B, FC, H, W = frames.shape
         p = self.patch_embedding.proj.kernel_size[0]
 
+        # Can try history as separate tokens in the future
         inputs = [frames, self.history_encoder(history)] + ([history[:, -1]] if self.current_frame else [])
+        # Can try different patch embeddings for the inputs in the future
         frame_tokens = self.pe(self.patch_embedding(torch.cat(inputs, dim=1)))
         if self.dino_projection is not None:
+            # Can try dino tokens added directly for cross attention layer
             frame_tokens = frame_tokens + self.dino_projection(dino.float())
         action_tokens = self.action_in(actions) + self.action_pos
         state_tokens = self.proprio_in(next_states) + self.proprio_pos
         x = torch.cat([frame_tokens, action_tokens, state_tokens], dim=1)
         n_frame, n_action = frame_tokens.shape[1], self.action_chunk
 
+        # Can test a concatenation version instead of summation.
         cond = (self.time_embedding(t_obs) + self.action_time_embedding(t_act) + self.text_projection(text)
                 + self.past_action_encoder(past_actions.flatten(1)) + self.proprio_encoder(state))
         if self.history_noise_embedding is not None:
