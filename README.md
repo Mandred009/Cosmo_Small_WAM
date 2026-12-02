@@ -12,6 +12,12 @@ and a chunk of future actions. The same network works as:
 - or both together.
 
 <p align="center">
+  <a href="docs/assets/so101_stack.mp4"><img src="docs/assets/so101_stack.gif" width="600" alt="A real SO-101 arm stacking cubes: live wrist camera next to the model's imagined frames"></a><br>
+  <em>On a real SO-101 with only a wrist camera: the live view (left) next to what the model imagines (right), at 6× speed.
+  <a href="docs/assets/so101_stack.mp4">Full video</a>.</em>
+</p>
+
+<p align="center">
   <img src="docs/assets/libero_policy.gif" width="576" alt="The WAM as a policy: six LIBERO tasks solved in the simulator"><br>
   <em>As a policy: closed-loop LIBERO episodes, one model for all tasks.</em>
 </p>
@@ -223,7 +229,7 @@ Each episode is an `episode_*.npz` with T transitions:
   trained on tens of demonstrations are sensitive to placement and setup; consecutive plans still
   disagree more than they should.
 - Also seems like the robot is camera shy as it failed more when I was trying to record it with my phone :)
-- Its also strange some checkpoints were working very well with temporal ensembling and other not that great.
+- It's also strange: some checkpoints were working very well with temporal ensembling and other not that great.
 
 ## Experiments
 
