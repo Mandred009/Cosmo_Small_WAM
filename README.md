@@ -1,6 +1,8 @@
 # Cosmo: a small world-action model
 
-**Write-up:** [how the model and its training work, with diagrams](https://mandred009.github.io/Cosmo_Small_WAM/)
+**Write-up:** [How the model and its training work, with diagrams](https://mandred009.github.io/Cosmo_Small_WAM/)
+
+**SO-101 Demo:** [Youtube demo](https://youtube.com/shorts/MV59WmabutI)
 
 A small world-action model (WAM) for robot manipulation, built from scratch in PyTorch and
 trained on a single GPU. One latent diffusion transformer (~52M parameters) on top of a
