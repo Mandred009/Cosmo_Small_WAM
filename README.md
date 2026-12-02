@@ -12,7 +12,7 @@ and a chunk of future actions. The same network works as:
 - or both together.
 
 <p align="center">
-  <a href="docs/assets/so101_stack.mp4"><img src="docs/assets/so101_stack.gif" width="600" alt="A real SO-101 arm stacking cubes: live wrist camera next to the model's imagined frames"></a><br>
+  <a href="docs/assets/so101_stack.mp4"><img src="docs/assets/so101_stack.webp" width="720" alt="A real SO-101 arm stacking cubes: live wrist camera next to the model's imagined frames"></a><br>
   <em>On a real SO-101 with only a wrist camera: the live view (left) next to what the model imagines (right), at 6× speed.
   <a href="docs/assets/so101_stack.mp4">Full video</a>.</em>
 </p>
