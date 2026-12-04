@@ -3,6 +3,7 @@ torch>=2.7,<2.12
 numpy>=2,<2.3
 Pillow
 PyYAML
+tqdm
 tensorboard
 matplotlib
 pyarrow

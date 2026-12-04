@@ -14,11 +14,13 @@ import argparse
 import concurrent.futures as cf
 import json
 from pathlib import Path
+import sys
 
 import av
 import numpy as np
 from PIL import Image
 import pyarrow.parquet as pq
+from tqdm import tqdm
 
 
 def decode(path, size):
@@ -169,12 +171,15 @@ def main():
             tasks.append((convert_video_file_v3, (root, camera, out_dir, args.hz, args.size, video, group), video))
     with cf.ProcessPoolExecutor(args.workers) as pool:
         futures = {pool.submit(fn, *fn_args): label for fn, fn_args, label in tasks}
-        for future in cf.as_completed(futures):
+        for future in tqdm(cf.as_completed(futures), total=len(futures), desc='Converting', unit='job',
+                           disable=not sys.stderr.isatty()):
             root = futures[future]
             try:
-                print(f'{root}: {future.result()} episodes', flush=True)
+                tqdm.write(f'{root}: {future.result()} episodes')
+                sys.stdout.flush()
             except Exception as error:
-                print(f'{root}: FAILED ({error})', flush=True)
+                tqdm.write(f'{root}: FAILED ({error})')
+                sys.stdout.flush()
 
 
 if __name__ == '__main__':

@@ -13,10 +13,12 @@
 import argparse
 import json
 from pathlib import Path
+import sys
 
 import numpy as np
 from PIL import Image
 import torch
+from tqdm import tqdm
 
 from dino import DinoEncoder
 from train_wam import WAMDataset
@@ -163,7 +165,8 @@ def main():
     pixel = {key: torch.zeros(args.horizon) for key in ('wam', 'baseline')}
     state_err = {key: torch.zeros(args.horizon) for key in ('wam', 'baseline')}
     generator = torch.Generator(device=device).manual_seed(args.seed)
-    for b in range(0, len(starts), args.batch_size):
+    for b in tqdm(range(0, len(starts), args.batch_size), desc='Rollout', unit='batch', leave=False,
+                  disable=not sys.stderr.isatty()):
         batch = starts[b:b + args.batch_size]
         latents, states = world_rollout(model, data, batch, args.horizon, alpha_bars, steps, generator, frame_dino)
         last = torch.stack([real(e, s + K - 1) for e, s in batch])
@@ -197,7 +200,8 @@ def main():
     first, whole, gripper = (dict.fromkeys(keys, 0.0) for _ in range(3))
     windows, counted = 0, 0.0
     indices = torch.linspace(0, len(data) - 1, min(args.policy_windows, len(data))).long().tolist()
-    for b in range(0, len(indices), args.batch_size):
+    for b in tqdm(range(0, len(indices), args.batch_size), desc='Policy', unit='batch', leave=False,
+                  disable=not sys.stderr.isatty()):
         items = [data[i] for i in indices[b:b + args.batch_size]]
         batch = {key: torch.stack([item[key] for item in items]).to(device) for key in items[0]}
         mask = batch['action_mask'][..., None]
