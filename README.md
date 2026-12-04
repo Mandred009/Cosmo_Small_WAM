@@ -187,7 +187,9 @@ demonstration lands in training (`split_like_wam: true` does the same for the VA
 ## Real robot
 
 Export a trained run (`export_model.py <run> <folder>`, optionally upload the folder to the
-Hugging Face Hub) and run it on an arm with the Python 3.12 environment from Setup.
+Hugging Face Hub) and run it on an arm with the Python 3.12 environment from Setup. Use
+`--robot so101` (default) or `--robot so100` for the matching follower arm. A model fine-tuned on
+one arm's demonstrations may need fine-tuning for the other.
 
 ```bash
 .venv/bin/python run_so101.py path/to/exported/model --port /dev/ttyACM0 --camera 0 \
