@@ -85,6 +85,10 @@ uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python --torch-backend=auto -r requirements.txt
 ```
 
+Alternatively, install the repository as a package (editable) with `pip install -e .`; use
+`pip install -e ".[robot]"` for the SO-101/LeRobot dependencies or `pip install -e ".[libero]"`
+for the LIBERO simulator extras.
+
 This installs the SO-101 motor driver, the DINOv2 dependencies, and the live preview. For a
 private Hub model or dataset, sign in with `.venv/bin/hf auth login`.
 
