@@ -5,12 +5,14 @@ from concurrent.futures import ThreadPoolExecutor
 import zipfile
 from datetime import datetime
 from pathlib import Path
+import sys
 
 import numpy as np
 from PIL import Image
 import torch
 from torch.utils.data import DataLoader, Dataset
 from torch.utils.tensorboard import SummaryWriter
+from tqdm import tqdm
 
 from vae_model import build_vae
 from utils import get_config, count_params, write_run_info, split_episodes
@@ -48,7 +50,10 @@ def run_epoch(model, loader, device, beta, optimizer=None, max_batches=None):
     count = 0
 
     with torch.set_grad_enabled(training):
-        for batch_index, images in enumerate(loader):
+        total = len(loader) if max_batches is None else min(len(loader), max_batches)
+        progress = tqdm(loader, total=total, desc='train' if training else 'val', unit='batch', leave=False,
+                        disable=not sys.stderr.isatty())
+        for batch_index, images in enumerate(progress):
             if max_batches is not None and batch_index >= max_batches:
                 break
             images = images.to(device)

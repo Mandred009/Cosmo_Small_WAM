@@ -23,6 +23,7 @@ import copy
 from datetime import datetime
 import hashlib
 from pathlib import Path
+import sys
 import time
 
 import numpy as np
@@ -31,6 +32,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 from torch.utils.tensorboard import SummaryWriter
 from PIL import Image
+from tqdm import tqdm
 
 from dino import DinoEncoder
 from utils import count_params, get_config, quat2axisangle, split_episodes, write_run_info
@@ -128,11 +130,14 @@ class WAMDataset(Dataset):
         if max_windows is not None:  # quick tests: roughly enough episodes for max_windows
             files = files[:max(1, max_windows // 100)]
         episodes = []
-        with ThreadPoolExecutor(16) as pool:  # files load in parallel (bounded batches); encoding uses one GPU
+        # Files load in parallel (bounded batches); encoding uses one GPU.
+        with ThreadPoolExecutor(16) as pool, tqdm(total=len(files), desc='Encoding', unit='episode',
+                                                  leave=False, disable=not sys.stderr.isatty()) as progress:
             for i in range(0, len(files), 32):
                 batch = files[i:i + 32]
                 for raw, path in zip(pool.map(lambda p: read_episode(p, settings, dino and dino.name), batch), batch):
                     episodes.append(encode_episode(raw, path, settings, vae, device, dino))
+                    progress.update()
         for path, episode in zip(files, episodes):
             transitions = len(episode['actions'])
             # No episode boundary inside the history; a terminal target is allowed.
@@ -247,7 +252,8 @@ def run_epoch(model, loader, alpha_bars, device, settings, seed, optimizer=None,
     generator = None if training else torch.Generator(device=device).manual_seed(seed)
     totals, count = torch.zeros(4), 0
     with torch.set_grad_enabled(training):
-        for batch in loader:
+        for batch in tqdm(loader, desc='train' if training else 'eval', unit='batch', leave=False,
+                          disable=not sys.stderr.isatty()):
             batch = {key: value.to(device) for key, value in batch.items()}
             B = len(batch['z'])
             # Noise each target at its timestep; the model predicts v = sqrt(ab)*noise - sqrt(1-ab)*x0.
