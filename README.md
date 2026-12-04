@@ -1,5 +1,7 @@
 # Cosmo: a small world-action model
 
+[![tests](https://github.com/Mandred009/Cosmo_Small_WAM/actions/workflows/tests.yml/badge.svg)](https://github.com/Mandred009/Cosmo_Small_WAM/actions/workflows/tests.yml)
+
 **Write-up:** [How the model and its training work, with diagrams](https://mandred009.github.io/Cosmo_Small_WAM/)
 
 **SO-101 Demo:** [Youtube demo](https://youtube.com/shorts/MV59WmabutI)

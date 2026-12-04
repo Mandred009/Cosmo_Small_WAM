@@ -1,0 +1,40 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      # CPU-only PyTorch and the libraries the scripts import; LeRobot and LIBERO are not needed here.
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install numpy PyYAML Pillow tensorboard matplotlib pyarrow av huggingface-hub transformers \
+            opencv-python-headless pytest
+
+      - name: Every script starts
+        run: |
+          for script in train_vae train_wam eval_wam convert_lerobot convert_libero download_wrist_data \
+              embed_instructions export_model run_so101 eval_sim benchmark_sim eval_dream; do
+            python "$script.py" --help > /dev/null || { echo "::error::$script.py --help failed"; exit 1; }
+          done
+
+      - name: Tests
+        run: |
+          if [ -d tests ]; then pytest tests -q; else echo "No tests yet"; fi
