@@ -143,8 +143,11 @@ class WAMDiT(nn.Module):
     def __init__(self, d_model: int, heads: int, seq_len: int, dropout: float, no_dit_blocks: int, in_channels_z: int,
                  patch_size: int, no_actions: int, obs_len: int, history_len: int, text_dim: int,
                  action_chunk: int = 8, frame_chunk: int = 1, history_noise: bool = True,
-                 current_frame: bool = False, dino_dim: int = 0):
+                 current_frame: bool = False, dino_dim: int = 0,
+                 cond_mlp: bool = False, cond_mlp_hidden_dim: int | None = None, cond_mlp_layers: int = 2):
         super().__init__()
+        if cond_mlp and cond_mlp_layers < 1:
+            raise ValueError(f'cond_mlp_layers must be >= 1, got {cond_mlp_layers}')
         self.frame_chunk, self.action_chunk, self.current_frame = frame_chunk, action_chunk, current_frame
 
         # Tokens. Frame patches see the F noisy future frames and the encoded history as channels
@@ -168,6 +171,20 @@ class WAMDiT(nn.Module):
             nn.Linear(max(1, history_len - 1) * no_actions, d_model), nn.SiLU(), nn.Linear(d_model, d_model))
         self.proprio_encoder = nn.Sequential(nn.Linear(obs_len, d_model), nn.SiLU(), nn.Linear(d_model, d_model))
         self.history_noise_embedding = SinusoidalTimeEmbedding(d_model) if history_noise else None
+        self.cond_mlp = cond_mlp
+        if cond_mlp:
+            hidden_dim = d_model if cond_mlp_hidden_dim is None else cond_mlp_hidden_dim
+            self.cond_input_norms = nn.ModuleList([nn.LayerNorm(d_model) for _ in range(6)])
+            dims = [6 * d_model] + [hidden_dim] * (cond_mlp_layers - 1) + [d_model]
+            layers = []
+            for i, (in_d, out_d) in enumerate(zip(dims[:-1], dims[1:])):
+                if i > 0:
+                    layers.append(nn.SiLU())
+                layers.append(nn.Linear(in_d, out_d))
+            # Zero-init residual output so fine-tuning starts identical to base_sum.
+            nn.init.zeros_(layers[-1].weight)
+            nn.init.zeros_(layers[-1].bias)
+            self.cond_mix_mlp = nn.Sequential(*layers)
         # Optional DINOv2 features of the current frame, added per frame token (zero-initialized).
         self.dino_projection = None
         if dino_dim:
@@ -219,12 +236,28 @@ class WAMDiT(nn.Module):
         x = torch.cat([frame_tokens, action_tokens, state_tokens], dim=1)
         n_frame, n_action = frame_tokens.shape[1], self.action_chunk
 
-        # Can test a concatenation version instead of summation.
-        cond = (self.time_embedding(t_obs) + self.action_time_embedding(t_act) + self.text_projection(text)
-                + self.past_action_encoder(past_actions.flatten(1)) + self.proprio_encoder(state))
-        if self.history_noise_embedding is not None:
-            level = history_noise if history_noise is not None else torch.zeros(B, device=frames.device)
-            cond = cond + self.history_noise_embedding(level * 1000)  # noise std in [0, 1) -> timestep scale
+        if self.cond_mlp:
+            t_obs_emb = self.time_embedding(t_obs)
+            t_act_emb = self.action_time_embedding(t_act)
+            text_emb = self.text_projection(text)
+            past_emb = self.past_action_encoder(past_actions.flatten(1))
+            proprio_emb = self.proprio_encoder(state)
+            if self.history_noise_embedding is not None:
+                level = history_noise if history_noise is not None else torch.zeros(B, device=frames.device)
+                hn_emb = self.history_noise_embedding(level * 1000)
+            else:
+                hn_emb = torch.zeros_like(t_obs_emb)
+            embs = (t_obs_emb, t_act_emb, text_emb, past_emb, proprio_emb, hn_emb)
+            base_sum = t_obs_emb + t_act_emb + text_emb + past_emb + proprio_emb + hn_emb
+            normed = torch.cat([norm(e) for norm, e in zip(self.cond_input_norms, embs)], dim=-1)
+            cond = base_sum + self.cond_mix_mlp(normed)
+        else:
+            # Can test a concatenation version instead of summation.
+            cond = (self.time_embedding(t_obs) + self.action_time_embedding(t_act) + self.text_projection(text)
+                    + self.past_action_encoder(past_actions.flatten(1)) + self.proprio_encoder(state))
+            if self.history_noise_embedding is not None:
+                level = history_noise if history_noise is not None else torch.zeros(B, device=frames.device)
+                cond = cond + self.history_noise_embedding(level * 1000)  # noise std in [0, 1) -> timestep scale
 
         for block in self.Dit_backbone:
             x = block(x, cond)

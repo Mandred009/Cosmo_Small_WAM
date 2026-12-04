@@ -340,8 +340,8 @@ def load_vae(path, device):
 
 def load_pretrained(model, state):
     """Load a checkpoint, also into a model with optional inputs the checkpoint lacks: those start
-    as a no-op (extra patch-embedding input channels get zero weights, the DINO projection keeps
-    its zero initialization), so the model starts as the checkpoint."""
+    as a no-op (extra patch-embedding input channels get zero weights, the DINO projection and
+    cond_mlp layers keep their zero initialization), so the model starts as the checkpoint."""
     own, state = model.state_dict(), dict(state)
     for key, value in state.items():
         if key in own and own[key].shape != value.shape and own[key].shape[0] == value.shape[0]:
@@ -349,7 +349,8 @@ def load_pretrained(model, state):
             grown[:, :value.shape[1]] = value  # new input channels come last
             state[key] = grown
     missing, unexpected = model.load_state_dict(state, strict=False)
-    if unexpected or any(not key.startswith('dino_projection') for key in missing):
+    allowed = ('dino_projection',) + (('cond_input_norms.', 'cond_mix_mlp.') if getattr(model, 'cond_mlp', False) else ())
+    if unexpected or any(not key.startswith(allowed) for key in missing):
         raise SystemExit(f'Checkpoint does not fit the model: missing {missing}, unexpected {unexpected}')
 
 
