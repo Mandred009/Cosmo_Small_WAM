@@ -40,6 +40,9 @@ wam:
     action_chunk: 8  # future actions generated per call (A)
     current_frame: false  # true: also feed the latest frame's latent uncompressed (extra patch-embedding channels)
     dino_model: null  # e.g. "facebook/dinov2-small": DINOv2 features of the current frame as an extra input (dino.py)
+    cond_mlp: false  # true: residual MLP mixing the 6 global conditioning embeddings (zero-init)
+    cond_mlp_hidden_dim: 512  # hidden width of cond_mlp (defaults to d_model when omitted)
+    cond_mlp_layers: 2  # number of linear layers in cond_mlp
     no_actions: 7  # LIBERO: 6-D end-effector delta + gripper; SO-101: 6 joints
     obs_len: 7  # LIBERO eef_pose: position, axis-angle, gripper width; SO-101 state: 6
   diffusion:  # linear schedule, v-prediction, DDIM sampling
