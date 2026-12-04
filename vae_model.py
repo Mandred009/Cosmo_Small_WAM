@@ -60,7 +60,7 @@ class Encoder(nn.Module):
 
 class Decoder(nn.Module):
     def __init__(self, depth:int, input_size:int, embed_dim:int, activation:str='relu',
-                 width:int=32, res_blocks:int=0):
+                 width:int=32, res_blocks:int=0, decoder_upsample:str='deconv'):
         super().__init__()
         self.model = nn.Sequential()
         curr_filter = width * depth
@@ -76,8 +76,12 @@ class Decoder(nn.Module):
             next_filter = width * i if i > 0 else 3
             output_size = (input_size + 2**i - 1) // 2**i
             output_padding = output_size - (2 * feature_size - 1)
-            self.model.append(nn.ConvTranspose2d(curr_filter, next_filter, kernel_size=3,
-                                                stride=2, padding=1, output_padding=output_padding))
+            if decoder_upsample == 'nearest':
+                self.model.append(nn.Upsample(size=output_size, mode='nearest'))
+                self.model.append(nn.Conv2d(curr_filter, next_filter, kernel_size=3, padding=1))
+            else:
+                self.model.append(nn.ConvTranspose2d(curr_filter, next_filter, kernel_size=3,
+                                                    stride=2, padding=1, output_padding=output_padding))
             if i > 0 and activation=='relu':
                 self.model.append(nn.ReLU())
             curr_filter = next_filter
@@ -112,5 +116,6 @@ def build_vae(model_config):
     args = (model_config['depth'], model_config['image_size'],
             model_config['latent_dim'], model_config['activation'])
     kwargs = {'width': model_config.get('width', 32), 'res_blocks': model_config.get('res_blocks', 0)}
-    return VAE(Encoder(*args, **kwargs), Decoder(*args, **kwargs))
+    decoder_kwargs = dict(kwargs, decoder_upsample=model_config.get('decoder_upsample', 'deconv'))
+    return VAE(Encoder(*args, **kwargs), Decoder(*args, **decoder_kwargs))
 

@@ -11,6 +11,7 @@ vae:
     width: 128  # channels added per level (128, 256, 384, 512)
     res_blocks: 2  # residual blocks per resolution, in encoder and decoder
     activation: "relu"
+    decoder_upsample: "deconv"  # "deconv" (default) or "nearest" (upsample + conv)
   train:
     data_dir: "data/libero_demos"  # every episode_*.npz below this folder
     camera: "agentview_rgb"  # frames key in the episode files
