@@ -118,6 +118,103 @@ Headless rendering uses EGL (`MUJOCO_GL=egl`, set by the scripts).
 | `export_model.py` | Export a run as release files (`wam.pt`, `vae.pt`: weights, config, statistics) |
 | `utils.py` | Config loading, episode splits, quaternion helpers, run metadata |
 
+## Configuration reference
+
+Every option in `config.yaml`, with its default. Keys marked with a star
+(⭐) matter most when fine-tuning the recipe on your own robot or dataset.
+
+### `vae.model` — VAE architecture
+
+| Key | Default | What it does |
+| --- | --- | --- |
+| `image_size` | `256` | Input frame resolution (pixels). |
+| `latent_dim` | `64` | Latent channels; the latent grid is `image_size / 2^depth` (16×16 here). |
+| `depth` | `4` | Number of downsampling levels in encoder/decoder. |
+| `width` | `128` | Channels added per level (128, 256, 384, 512). |
+| `res_blocks` | `2` | Residual blocks per resolution, in encoder and decoder. |
+| `activation` | `"relu"` | Activation function. |
+
+### `vae.train` — VAE training
+
+| Key | Default | What it does |
+| --- | --- | --- |
+| `data_dir` | `"data/libero_demos"` | Folder holding every `episode_*.npz`. ⭐ |
+| `camera` | `"agentview_rgb"` | Frames key read from the episode files. ⭐ |
+| `val_dir` | `"data/libero_demos/put_the_bowl_on_the_plate"` | Validate on this folder's held-out split; `null`: split `data_dir`. |
+| `split_like_wam` | `false` | `true`: use the WAM's split (each folder split by episode); ignored when `val_dir` is set. |
+| `test_tasks` | `[]` | Task folders excluded entirely (use `wam.train.test_tasks` for a clean held-out test). |
+| `val_fraction` | `0.2` | Held-out fraction of episodes for validation. ⭐ |
+| `frame_stride` | `4` | Keep every Nth training frame (consecutive frames are nearly identical). |
+| `lr` | `1.0e-4` | Learning rate. |
+| `batch_size` | `16` | Batch size. |
+| `epochs` | `12` | Number of epochs. |
+| `beta` | `1.0e-6` | KL weight (MSE is a pixel mean, KL a sum over latents). |
+| `seed` | `42` | Random seed. |
+| `output_dir` | `"runs/vae"` | Where checkpoints and logs are written. |
+
+### `wam.model` — WAM architecture
+
+| Key | Default | What it does |
+| --- | --- | --- |
+| `d_model` | `512` | Transformer width. |
+| `heads` | `8` | Attention heads. |
+| `no_dit_blocks` | `10` | Number of DiT blocks. |
+| `dropout` | `0.0` | Dropout rate. |
+| `in_channels_z` | `64` | Latent channels; must equal `vae.model.latent_dim`. |
+| `patch_size` | `2` | Latent patch size. |
+| `seq_len` | `64` | Frame tokens: `(16 / patch_size)^2`. |
+| `history_len` | `8` | History frames (K). |
+| `frame_chunk` | `8` | Future frames and states generated per call (F). |
+| `action_chunk` | `8` | Future actions generated per call (A). |
+| `current_frame` | `false` | `true`: also feed the latest frame's latent uncompressed (extra patch-embedding channels). |
+| `dino_model` | `null` | e.g. `"facebook/dinov2-small"`: DINOv2 features of the current frame as an extra input (`dino.py`). ⭐ |
+| `no_actions` | `7` | Action dimension: LIBERO 6-D end-effector delta + gripper; SO-101: 6 joints. ⭐ |
+| `obs_len` | `7` | State dimension: LIBERO `eef_pose` (position, axis-angle, gripper width) or SO-101 state. ⭐ |
+
+### `wam.diffusion` — diffusion schedule
+
+| Key | Default | What it does |
+| --- | --- | --- |
+| `num_timesteps` | `1000` | Diffusion steps in the linear schedule. |
+| `beta_start` | `1.0e-4` | Schedule start. |
+| `beta_end` | `0.02` | Schedule end. |
+
+### `wam.train` — WAM training
+
+| Key | Default | What it does |
+| --- | --- | --- |
+| `data_dir` | `"data/libero_demos"` | One folder per task; whole folders can be held out as test tasks. ⭐ |
+| `camera` | `"agentview_rgb"` | Frames key read from the episode files. |
+| `proprio_source` | `"eef_pose"` | `"eef_pose"` (LIBERO) or `"state"` (recorded state, e.g. LeRobot). ⭐ |
+| `relative_actions` | `false` | Train on action minus current state (needs equal action/state dims). ⭐ |
+| `pad_action` | `[0,0,0,0,0,0,-1.0]` | Raw action for start-padded windows (LIBERO: hold still, gripper open). |
+| `instruction_embeddings` | `"data/libero_demos/instruction_embeddings.pt"` | From `embed_instructions.py`. |
+| `test_tasks` | (4 LIBERO tasks) | Task folders held out entirely (generalization test). |
+| `val_fraction` | `0.2` | Held-out episodes of every training task; `0`: train on all. ⭐ |
+| `vae_checkpoint` | `"runs/vae/best.pt"` | VAE weights the WAM conditions on. |
+| `init_checkpoint` | `null` | Fine-tune from this WAM checkpoint. ⭐ |
+| `keep_init_stats` | `false` | Fine-tune: normalize with the init checkpoint's statistics instead of this data's. ⭐ |
+| `output_dir` | `"runs/wam"` | Where checkpoints and logs are written. |
+| `latent_cache` | `null` | Folder for per-episode latents (float16), reused by later runs with the same VAE. |
+| `lr` | `1.0e-4` | Learning rate. |
+| `weight_decay` | `0.01` | Weight decay. |
+| `batch_size` | `64` | Batch size. |
+| `epochs` | `91` | Number of epochs. |
+| `max_hours` | `null` | Stop after the epoch that crosses this many hours. |
+| `seed` | `42` | Random seed. |
+| `ema_decay` | `0.9999` | EMA decay; sampling uses the EMA weights. |
+| `history_noise_max` | `0.7` | History noise std ~ U(0, max) in training, embedded as conditioning. |
+| `history_dropout` | `0.2` | Zero each history frame with this probability in training. |
+| `start_padding` | `true` | K-1 windows per episode before frame 0 (first frame repeated, `pad_action`). |
+| `p_world_mode` | `0.25` | Share of samples with clean actions (world-model mode). |
+| `p_policy_mode` | `0.25` | Share of samples with fully noised observations (policy mode). |
+| `action_loss_weight` | `1.0` | Weight of the action loss. |
+| `proprio_loss_weight` | `1.0` | Weight of the state (proprioception) loss. |
+| `sample_steps` | `50` | DDIM steps at sampling time. |
+| `metric_windows` | `256` | Windows sampled per epoch for metrics; `best.pt` = lowest val policy action MSE. |
+| `preview_every` | `1` | Epochs between sampled metrics/previews. |
+| `save_every` | `10` | EMA-only snapshots (`epoch_NNN.pt`); `null`: off. |
+
 ## Model
 
 - **VAE**: images → 64-channel 16×16 latents. The WAM works on the latent means.
