@@ -91,6 +91,7 @@ def main():
     parser.add_argument('model', help='Hugging Face repo id, folder with wam.pt + vae.pt, or run folder')
     parser.add_argument('--port', required=True, help='serial port of the follower arm, e.g. /dev/ttyACM0')
     parser.add_argument('--camera', default='0', help='OpenCV index or device path of the wrist camera')
+    parser.add_argument('--robot', choices=['so101', 'so100'], default='so101', help='follower arm type')
     parser.add_argument('--robot-id', default='my_follower', help='calibration id used with lerobot-calibrate')
     parser.add_argument('--task', help='instruction (default: the first one the model was trained on)')
     parser.add_argument('--mode', choices=['joint', 'policy'], default='joint')
@@ -113,7 +114,12 @@ def main():
     if coeff is not None and not math.isfinite(coeff):
         parser.error('--temporal-ensemble-coeff must be finite')
     from lerobot.cameras.opencv.configuration_opencv import OpenCVCameraConfig
-    from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
+    from lerobot.robots.so_follower import (
+        SO100Follower,
+        SO100FollowerConfig,
+        SO101Follower,
+        SO101FollowerConfig,
+    )
 
     device = torch.device(args.device)
     checkpoint, model, vae = load_model(args.model, device)
@@ -155,7 +161,10 @@ def main():
         return (actions[0] * a_std + a_mean).cpu().numpy(), (dream * 255).byte().permute(0, 2, 3, 1).cpu().numpy()
 
     camera = int(args.camera) if args.camera.isdigit() else args.camera
-    robot = SO101Follower(SO101FollowerConfig(
+    robot_cls, config_cls = (
+        (SO100Follower, SO100FollowerConfig) if args.robot == 'so100' else (SO101Follower, SO101FollowerConfig)
+    )
+    robot = robot_cls(config_cls(
         port=args.port, id=args.robot_id, max_relative_target=args.max_relative_target, use_degrees=True,
         disable_torque_on_disconnect=not args.keep_torque,
         cameras={'wrist': OpenCVCameraConfig(index_or_path=camera, fps=30, width=640, height=480)}))
