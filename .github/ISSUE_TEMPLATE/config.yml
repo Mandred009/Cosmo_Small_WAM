@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Questions and discussion
+    url: https://github.com/Mandred009/Cosmo_Small_WAM/discussions
+    about: Usage questions, results to share, and ideas that are not yet a concrete task.

@@ -1,6 +1,10 @@
 # Cosmo: a small world-action model
 
 [![tests](https://github.com/Mandred009/Cosmo_Small_WAM/actions/workflows/tests.yml/badge.svg)](https://github.com/Mandred009/Cosmo_Small_WAM/actions/workflows/tests.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](#setup)
+[![Hugging Face model](https://img.shields.io/badge/%F0%9F%A4%97%20model-cosmo--wam--so101-yellow)](https://huggingface.co/Mandred009/cosmo-wam-so101-stack91-dino)
+[![Write-up](https://img.shields.io/badge/write--up-diagrams-green)](https://mandred009.github.io/Cosmo_Small_WAM/)
 
 **Write-up:** [How the model and its training work, with diagrams](https://mandred009.github.io/Cosmo_Small_WAM/)
 
@@ -331,8 +335,9 @@ Each episode is an `episode_*.npz` with T transitions:
 - On the real robot: about half of the attempts succeed, for one task in one scene. Small policies
   trained on tens of demonstrations are sensitive to placement and setup; consecutive plans still
   disagree more than they should.
-- Also seems like the robot is camera shy as it failed more when I was trying to record it with my phone :)
-- It's also strange: some checkpoints were working very well with temporal ensembling and other not that great.
+- Temporal ensembling is checkpoint-dependent: it helped some models a lot and made others worse,
+  including the final one, so it is off by default.
+- The robot also seems camera shy: it failed more often while I was filming it with my phone :)
 
 ## Experiments
 
@@ -366,6 +371,27 @@ Cosmo builds on ideas and data from:
 - [Qwen2.5](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct) (frozen instruction embeddings);
 - [DINOv2](https://github.com/facebookresearch/dinov2) (frozen features of the current frame).
 
+
+## Contributing
+
+Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md) and the issues labeled
+[`good first issue`](../../issues?q=is%3Aopen+label%3A%22good+first+issue%22) and
+[`help wanted`](../../issues?q=is%3Aopen+label%3A%22help+wanted%22). Questions and ideas go in
+[Discussions](../../discussions).
+
+## Citation
+
+If you use Cosmo in your research, use GitHub's "Cite this repository" button (from
+[`CITATION.cff`](CITATION.cff)), or:
+
+```bibtex
+@software{cosmo_wam,
+  author = {mandred009},
+  title  = {Cosmo: a small world-action model},
+  year   = {2026},
+  url    = {https://github.com/Mandred009/Cosmo_Small_WAM}
+}
+```
 
 ## License
 

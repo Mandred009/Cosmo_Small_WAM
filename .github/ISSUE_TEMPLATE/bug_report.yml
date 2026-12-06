@@ -1,0 +1,43 @@
+name: Bug report
+description: Something fails or behaves differently than documented
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command and config
+      description: The exact command, and your config or what you changed from `config.yaml`.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: error
+    attributes:
+      label: Full error or log
+      render: text
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      description: OS, Python, PyTorch and CUDA versions, GPU.
+      placeholder: Ubuntu 22.04, Python 3.12, torch 2.x + CUDA 12.x, RTX 3090
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Training (VAE or WAM)
+        - Evaluation / LIBERO benchmark
+        - Data conversion (LIBERO, LeRobot)
+        - Real robot (run_so101.py)
+        - Pretrained models / export
+        - Other

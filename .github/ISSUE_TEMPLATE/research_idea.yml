@@ -1,0 +1,27 @@
+name: Research idea or feature
+description: A change to the model, training or tooling
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Model and training changes are merged only with benchmark evidence; see
+        [CONTRIBUTING.md](https://github.com/Mandred009/Cosmo_Small_WAM/blob/main/CONTRIBUTING.md#changes-to-the-model-or-training).
+        Check the [`exp` branch](https://github.com/Mandred009/Cosmo_Small_WAM/tree/exp) first: the idea may already have been tried.
+  - type: textarea
+    id: idea
+    attributes:
+      label: Idea
+      description: What would change, and why it might help.
+    validations:
+      required: true
+  - type: textarea
+    id: evaluation
+    attributes:
+      label: How to evaluate it
+      description: Which metric or benchmark would show that it works (e.g. LIBERO success vs 81.4%).
+  - type: textarea
+    id: references
+    attributes:
+      label: References
+      description: Papers or code that use the idea.
