@@ -10,6 +10,7 @@ tasks) with eval_sim.py, one process per LIBERO suite in parallel, then writes
 import argparse
 import json
 import os
+import shlex
 from pathlib import Path
 import subprocess
 import sys
@@ -20,6 +21,10 @@ import numpy as np
 import torch
 
 from eval_sim import find_task, setup_libero
+
+
+# Run eval_sim.py next to this script, whatever the working directory.
+EVAL_SIM = Path(__file__).resolve().parent / 'eval_sim.py'
 
 
 def main():
@@ -52,7 +57,7 @@ def main():
     for suite, entries in ([] if args.summary_only else sorted(by_suite.items())):
         log = open(out_dir / f'{suite}.log', 'w')
         script = '; '.join(
-            f'{sys.executable} eval_sim.py {args.run_dir} --checkpoint {args.checkpoint} --mode {args.mode} '
+            f'{sys.executable} {shlex.quote(str(EVAL_SIM))} {args.run_dir} --checkpoint {args.checkpoint} --mode {args.mode} '
             f'--task {name} --episodes {args.episodes} --videos {args.videos}'
             for _, name in sorted(entries))
         processes.append((suite, subprocess.Popen(['bash', '-c', script], stdout=log, stderr=subprocess.STDOUT), log))
@@ -69,7 +74,7 @@ def main():
             if not (sim_dir / name / 'sim_metrics.json').exists():
                 print(f'  rerunning {name} (no results)', flush=True)
                 with open(out_dir / f'rerun_{name}.log', 'w') as log:
-                    subprocess.run([sys.executable, 'eval_sim.py', str(args.run_dir), '--checkpoint', args.checkpoint,
+                    subprocess.run([sys.executable, str(EVAL_SIM), str(args.run_dir), '--checkpoint', args.checkpoint,
                                     '--mode', args.mode, '--task', name, '--episodes', str(args.episodes),
                                     '--videos', str(args.videos)], stdout=log, stderr=subprocess.STDOUT)
     summary = {'run_dir': str(args.run_dir), 'checkpoint': args.checkpoint, 'checkpoint_epoch': checkpoint['epoch'],
