@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use Cosmo in your research, please cite it as below."
+title: "Cosmo: a small world-action model"
+type: software
+authors:
+  - alias: mandred009
+license: MIT
+repository-code: "https://github.com/Mandred009/Cosmo_Small_WAM"
+url: "https://mandred009.github.io/Cosmo_Small_WAM/"
+abstract: >-
+  A small world-action model for robot manipulation, trained on a single GPU. One latent
+  diffusion transformer (~52M parameters) on top of a convolutional VAE (~41M) jointly predicts
+  the next camera frames, the next robot states and a chunk of future actions, and works as a
+  world model, a policy, or both. 81.4% success on 36 LIBERO tasks; runs on a real SO-101 arm.
+keywords:
+  - world models
+  - robot learning
+  - diffusion policy
+  - diffusion transformer
+  - imitation learning
+  - LeRobot
+  - LIBERO
+date-released: "2026-12-05"
