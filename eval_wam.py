@@ -1,4 +1,4 @@
-"""Offline evaluation of a trained world-action model on its validation episodes (no simulator).
+"""Offline evaluation of a trained world-action model on held-out episodes.
 
 1. World-model rollout: from K real frames, the recorded actions drive the model; predicted
    frames and states are fed back as history and current state (no real state after the
@@ -16,14 +16,14 @@ from pathlib import Path
 import sys
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 import torch
 from tqdm import tqdm
 
 from dino import DinoEncoder
 from train_wam import WAMDataset
 from vae_model import build_vae
-from wam import WAMDiT, wam_sample
+from wam import WAMDiT, wam_sample, world_rollout
 
 # Validated categorical palette slots and chart ink tokens (dataviz reference palette).
 COLORS = {'wam': '#2a78d6', 'baseline': '#1baf7a'}
@@ -96,35 +96,24 @@ def plot(curves, labels, horizon, path, title, ylabel):
     plt.close(fig)
 
 
-@torch.no_grad()
-def world_rollout(model, data, starts, horizon, alpha_bars, steps, generator, frame_dino=None):
-    """Predicted latents [N, horizon, C, H, W] and normalized states [N, horizon, obs]. A DINO-conditioned
-    model gets the features of its own latest predicted frame (frame_dino: normalized latent -> features)."""
-    device = alpha_bars.device
-    K, A, F = data.history_len, data.action_chunk, model.frame_chunk
-    episodes = [data.episodes[e] for e, _ in starts]
-    history = torch.stack([ep['z'][s:s + K] for ep, (_, s) in zip(episodes, starts)]).float().to(device)  # float16 cache
-    state = torch.stack([ep['proprio'][s + K - 1] for ep, (_, s) in zip(episodes, starts)]).to(device)
-    text = torch.stack([data.text_table[ep['prompt']] for ep in episodes]).to(device)
-    C = history.shape[2]
-    dino = torch.stack([ep['dino'][s + K - 1] for ep, (_, s) in zip(episodes, starts)]).to(device) if frame_dino else None
-    chunk = lambda ep, i: ep['actions'][torch.arange(i - 1, i - 1 + A).clamp_max(len(ep['actions']) - 1)]
-    frames, states = [], []
-    for k in range(horizon):
-        index = [s + K + k for _, s in starts]  # the frame being predicted
-        past = torch.stack([ep['actions'][i - K:i - 1] for ep, i in zip(episodes, index)]).to(device)
-        if k % F == 0:  # one call yields F frames and states, used one step at a time
-            actions = torch.stack([chunk(ep, i) for ep, i in zip(episodes, index)]).to(device)
-            z_chunk, _, s_chunk = wam_sample(model, history.shape[:1] + history.shape[2:], actions.shape, state.shape[-1],
-                                             alpha_bars, steps, 'world', text, history, past, state,
-                                             actions=actions, generator=generator, dino=dino)
-        z, state = z_chunk[:, (k % F) * C:(k % F + 1) * C], s_chunk[:, k % F]  # own state fed back
-        frames.append(z)
-        states.append(state)
-        history = torch.cat([history[:, 1:], z[:, None]], dim=1)
-        if frame_dino:
-            dino = frame_dino(z).to(device)
-    return torch.stack(frames, 1), torch.stack(states, 1)
+def write_replay(path, panels, fps):
+    import av
+
+    height, width = panels[0][1][0].shape[:2]
+    with av.open(str(path), mode='w') as container:
+        stream = container.add_stream('libx264', rate=fps)
+        stream.width, stream.height, stream.pix_fmt = width * len(panels), height + 20, 'yuv420p'
+        for images in zip(*(frames for _, frames in panels)):
+            canvas = Image.new('RGB', (stream.width, stream.height), '#151515')
+            draw = ImageDraw.Draw(canvas)
+            for column, ((label, _), image) in enumerate(zip(panels, images)):
+                draw.text((column * width + 4, 4), label, fill='white')
+                canvas.paste(Image.fromarray(image), (column * width, 20))
+            frame = av.VideoFrame.from_ndarray(np.asarray(canvas), format='rgb24')
+            for packet in stream.encode(frame):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
 
 
 @torch.no_grad()
@@ -132,18 +121,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('run_dir', type=Path, help='run folder containing wam/<checkpoint>')
     parser.add_argument('--checkpoint', default='best.pt')
+    parser.add_argument('--split', choices=('val', 'test'), default='val')
     parser.add_argument('--horizon', type=int, default=50)
     parser.add_argument('--starts', type=int, nargs='+', default=[0, 10, 20])
     parser.add_argument('--batch-size', type=int, default=64)
     parser.add_argument('--policy-windows', type=int, default=2000, help='evenly spaced validation windows for the policy part')
-    parser.add_argument('--rollout-episodes', type=int, default=64, help='evenly spaced validation episodes for rollouts')
+    parser.add_argument('--rollout-episodes', type=int, default=64, help='evenly spaced held-out episodes for rollouts')
+    parser.add_argument('--replay-fps', type=int, help='save side-by-side replays at this playback speed')
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     args = parser.parse_args()
+    if args.replay_fps is not None and args.replay_fps <= 0:
+        parser.error('--replay-fps must be positive')
     device = torch.device(args.device)
     checkpoint, model, vae = load(args.run_dir, device, args.checkpoint)
     settings = checkpoint['config']['train']
-    data, stats, raw_states = checkpoint_dataset(checkpoint, [Path(f) for f in checkpoint['val_files']], vae, device)
+    world_only = settings.get('world_only', False)
+    files = [Path(f) for f in checkpoint[f'{args.split}_files']]
+    if not files:
+        parser.error(f'No episodes were saved for the {args.split} split')
+    data, stats, raw_states = checkpoint_dataset(checkpoint, files, vae, device)
     K, steps = data.history_len, settings['sample_steps']
     a_mean, a_std = stats['action_mean'].to(device), stats['action_std'].to(device)
     o_mean, o_std = stats['proprio_mean'].to(device), stats['proprio_std'].to(device)
@@ -156,12 +153,15 @@ def main():
     decode = lambda z: vae.decoder(z * latent_std + latent_mean).clamp(0, 1)
     frame_dino = (lambda z: data.dino((decode(z) * 255).round().byte().permute(0, 2, 3, 1))) if data.dino else None
     to_uint8 = lambda image: (image.clamp(0, 1).permute(1, 2, 0).cpu().numpy() * 255).round().astype(np.uint8)
-    out_dir = args.run_dir / 'wam' / ('eval' if args.checkpoint == 'best.pt' else f'eval_{Path(args.checkpoint).stem}')
+    name = 'eval' if args.checkpoint == 'best.pt' else f'eval_{Path(args.checkpoint).stem}'
+    out_dir = args.run_dir / 'wam' / (name if args.split == 'val' else f'{name}_{args.split}')
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. World-model rollout with the model's own state estimates.
     starts = [(e, s) for e in rollout_episodes for s in args.starts
               if s + K + args.horizon <= len(data.episodes[e]['z'])]
+    if not starts:
+        parser.error('No chosen episode and start have enough frames for this horizon')
     pixel = {key: torch.zeros(args.horizon) for key in ('wam', 'baseline')}
     state_err = {key: torch.zeros(args.horizon) for key in ('wam', 'baseline')}
     generator = torch.Generator(device=device).manual_seed(args.seed)
@@ -182,18 +182,56 @@ def main():
             examples = (latents[:4], batch[:4])
     pixel = {key: (value / len(starts)).tolist() for key, value in pixel.items()}
     state_err = {key: (value / len(starts)).tolist() for key, value in state_err.items()}
-    marks = [k for k in (1, 5, 10, 20, 30, 40, 50) if k <= args.horizon]
+    report_steps = (1, 8, 16, 32) if world_only else (1, 5, 10, 20, 30, 40, 50)
+    marks = [k for k in report_steps if k <= args.horizon]
     plot(pixel, {'wam': 'WAM (own state fed back)', 'baseline': 'Copy last real frame'}, args.horizon,
          out_dir / 'world_rollout_pixel_mse.png', f'WAM rollout, {len(starts)} rollouts ({args.run_dir.name})',
          'Pixel MSE vs real frame')
     plot(state_err, {'wam': 'WAM (own state fed back)', 'baseline': 'Keep start state'}, args.horizon,
-         out_dir / 'world_rollout_state_mse.png', f'WAM predicted robot state ({args.run_dir.name})',
+         out_dir / 'world_rollout_state_mse.png', f'WAM predicted state ({args.run_dir.name})',
          'State MSE (raw units)')
     latents, batch = examples
     for i, (e, s) in enumerate(batch):
         rows = [[to_uint8(real(e, s + K + k - 1)) for k in marks], [to_uint8(decode(latents[i, k - 1:k])[0]) for k in marks]]
         Image.fromarray(np.concatenate([np.concatenate(r, axis=1) for r in rows], axis=0)).save(
             out_dir / f'world_rollout_example_{i}.png')
+
+    report = {'run_dir': str(args.run_dir), 'checkpoint': args.checkpoint, 'checkpoint_epoch': checkpoint['epoch'],
+              'rollouts': len(starts), 'horizon': args.horizon,
+              'pixel_mse': {key: {k: round(v[k - 1], 6) for k in marks} for key, v in pixel.items()},
+              'state_mse': {key: {k: round(v[k - 1], 6) for k in marks} for key, v in state_err.items()}}
+    if args.replay_fps:
+        targets = torch.stack([torch.stack([real(e, s + K + k) for k in range(args.horizon)]) for e, s in batch])
+        if world_only:
+            recorded = torch.stack([data.episodes[e]['actions'][s + K - 1:s + K - 1 + args.horizon] for e, s in batch])
+            # Reuse valid controls from a different window to preserve always-held buttons.
+            shuffled = recorded.roll(1, 0) if len(batch) > 1 else recorded.flip(1)
+            latents, _ = world_rollout(model, data, batch, args.horizon, alpha_bars, steps,
+                                       torch.Generator(device=device).manual_seed(args.seed), frame_dino)
+            alternate, _ = world_rollout(model, data, batch, args.horizon, alpha_bars, steps,
+                                         torch.Generator(device=device).manual_seed(args.seed), frame_dino, shuffled)
+            alternate_images = torch.stack([decode(example) for example in alternate])
+        predictions = torch.stack([decode(example) for example in latents])
+        if world_only:
+            report['replay_windows'] = len(batch)
+            report['replay_mse_with_recorded_controls'] = (predictions - targets).square().mean().item()
+            report['replay_mse_with_shuffled_controls'] = (alternate_images - targets).square().mean().item()
+        for i, (target, prediction) in enumerate(zip(targets, predictions)):
+            views = [('Recorded', target), ('Predicted', prediction)]
+            if world_only:
+                views.append(('Shuffled controls', alternate_images[i]))
+            write_replay(out_dir / f'world_rollout_{i}.mp4',
+                         [(label, [to_uint8(frame) for frame in images]) for label, images in views], args.replay_fps)
+
+    print(f'World-model rollout ({len(starts)} rollouts, own state fed back):')
+    print(f"{'step':>5} {'pixel WAM':>10} {'copy-last':>10} {'state WAM':>10} {'keep-state':>10}")
+    for k in marks:
+        print(f"{k:>5} {pixel['wam'][k-1]:>10.5f} {pixel['baseline'][k-1]:>10.5f} "
+              f"{state_err['wam'][k-1]:>10.6f} {state_err['baseline'][k-1]:>10.6f}")
+    if world_only:
+        (out_dir / 'eval_metrics.json').write_text(json.dumps(report, indent=2) + '\n')
+        print(f'Saved metrics, plots and examples to {out_dir.resolve()}')
+        return
 
     # 2. Policy: action chunks on every validation window (raw units).
     keys = ('policy', 'joint', 'repeat_last')
@@ -220,20 +258,11 @@ def main():
             gripper[key] += (torch.sign(prediction[:, 0, -1]) == torch.sign(truth[:, 0, -1])).float().sum().item()
         windows += len(items)
         counted += mask.sum().item()
-    report = {'run_dir': str(args.run_dir), 'checkpoint': args.checkpoint, 'checkpoint_epoch': checkpoint['epoch'],
-              'rollouts': len(starts), 'horizon': args.horizon,
-              'pixel_mse': {key: {k: round(v[k - 1], 6) for k in marks} for key, v in pixel.items()},
-              'state_mse': {key: {k: round(v[k - 1], 6) for k in marks} for key, v in state_err.items()},
-              'policy_windows': windows,
+    report.update({'policy_windows': windows,
               'first_action_mse': {k: round(v / windows, 6) for k, v in first.items()},
               'chunk_action_mse': {k: round(v / counted, 6) for k, v in whole.items()},
-              'first_action_gripper_sign_accuracy': {k: round(v / windows, 4) for k, v in gripper.items()}}
+              'first_action_gripper_sign_accuracy': {k: round(v / windows, 4) for k, v in gripper.items()}})
     (out_dir / 'eval_metrics.json').write_text(json.dumps(report, indent=2) + '\n')
-    print(f'World-model rollout ({len(starts)} rollouts, own state fed back):')
-    print(f"{'step':>5} {'pixel WAM':>10} {'copy-last':>10} {'state WAM':>10} {'keep-state':>10}")
-    for k in marks:
-        print(f"{k:>5} {pixel['wam'][k-1]:>10.5f} {pixel['baseline'][k-1]:>10.5f} "
-              f"{state_err['wam'][k-1]:>10.6f} {state_err['baseline'][k-1]:>10.6f}")
     print(f'Policy on {windows} validation windows (raw action units):')
     for key in keys:
         print(f"  {key:>11}: first-action MSE {report['first_action_mse'][key]:.5f} | chunk MSE "

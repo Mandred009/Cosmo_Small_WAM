@@ -1,0 +1,22 @@
+# Continue the Arena 2 VAE with the extended training manifest.
+# Use --resume runs/doomshift_arena2/vae/last.pt for the first continuation.
+vae:
+  model:
+    image_size: 128
+    latent_dim: 64
+    depth: 4
+    width: 128
+    res_blocks: 2
+    activation: relu
+  train:
+    data_dir: data/doomshift
+    split_manifest: data/doomshift/splits_train18.json
+    camera: doom_rgb
+    frame_stride: 4
+    lr: 1.0e-4
+    batch_size: 8
+    epochs: 20
+    beta: 1.0e-8
+    compact_best: true
+    seed: 42
+    output_dir: runs/doomshift_arena2_vae_extended

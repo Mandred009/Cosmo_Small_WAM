@@ -287,3 +287,40 @@ def wam_sample(model, frame_shape, action_shape, proprio_dim, alpha_bars, steps,
             acts = ddim_step(acts, v_actions, ab, ab_prev)
     return (None if mode == 'policy' else frames, None if mode == 'world' else acts,
             None if mode == 'policy' else next_states)
+
+
+@torch.no_grad()
+def world_rollout(model, data, starts, horizon, alpha_bars, steps, generator, frame_dino=None, action_override=None):
+    """Predicted latents [N, horizon, C, H, W] and normalized states [N, horizon, obs]. A DINO-conditioned
+    model gets the features of its own latest predicted frame (frame_dino: normalized latent -> features)."""
+    device = alpha_bars.device
+    K, A, F = data.history_len, data.action_chunk, model.frame_chunk
+    episodes = [data.episodes[e] for e, _ in starts]
+    action_series = [ep['actions'] for ep in episodes]
+    if action_override is not None:
+        action_series = [series.clone() for series in action_series]
+        for series, (_, start), replacement in zip(action_series, starts, action_override):
+            first = start + K - 1
+            series[first:first + horizon] = replacement
+    history = torch.stack([ep['z'][s:s + K] for ep, (_, s) in zip(episodes, starts)]).float().to(device)  # float16 cache
+    state = torch.stack([ep['proprio'][s + K - 1] for ep, (_, s) in zip(episodes, starts)]).to(device)
+    text = torch.stack([data.text_table[ep['prompt']] for ep in episodes]).to(device)
+    C = history.shape[2]
+    dino = torch.stack([ep['dino'][s + K - 1] for ep, (_, s) in zip(episodes, starts)]).to(device) if frame_dino else None
+    chunk = lambda series, i: series[torch.arange(i - 1, i - 1 + A).clamp_max(len(series) - 1)]
+    frames, states = [], []
+    for k in range(horizon):
+        index = [s + K + k for _, s in starts]  # the frame being predicted
+        past = torch.stack([series[i - K:i - 1] for series, i in zip(action_series, index)]).to(device)
+        if k % F == 0:  # one call yields F frames and states, used one step at a time
+            actions = torch.stack([chunk(series, i) for series, i in zip(action_series, index)]).to(device)
+            z_chunk, _, s_chunk = wam_sample(model, history.shape[:1] + history.shape[2:], actions.shape, state.shape[-1],
+                                             alpha_bars, steps, 'world', text, history, past, state,
+                                             actions=actions, generator=generator, dino=dino)
+        z, state = z_chunk[:, (k % F) * C:(k % F + 1) * C], s_chunk[:, k % F]  # own state fed back
+        frames.append(z)
+        states.append(state)
+        history = torch.cat([history[:, 1:], z[:, None]], dim=1)
+        if frame_dino:
+            dino = frame_dino(z).to(device)
+    return torch.stack(frames, 1), torch.stack(states, 1)

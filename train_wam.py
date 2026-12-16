@@ -14,14 +14,17 @@
    the model is told) so that it tolerates its own imperfect frames in rollouts.
 4. Evaluation and checkpoints. Every epoch: validation losses and last.pt. Every
    preview_every epochs: sampled actions/states/frames in raw units and a preview image;
-   best.pt keeps the lowest sampled validation policy error. Sampling uses EMA weights.
+   best.pt keeps the lowest sampled validation policy error or world-only rollout error.
+   Sampling uses EMA weights.
 """
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import copy
 from datetime import datetime
 import hashlib
+from itertools import islice
 from pathlib import Path
 import sys
 import time
@@ -35,15 +38,17 @@ from PIL import Image
 from tqdm import tqdm
 
 from dino import DinoEncoder
-from utils import count_params, get_config, quat2axisangle, split_episodes, write_run_info
+from utils import atomic_output, count_params, get_config, load_episode_splits, quat2axisangle, save_checkpoint, split_episodes, write_run_info
 from vae_model import build_vae
-from wam import WAMDiT, wam_sample
+from wam import WAMDiT, wam_sample, world_rollout
 
 
 # --- Data --------------------------------------------------------------------------------
 
 def split_files(settings, seed):
     """Whole test_tasks folders are held out; every other folder is split by episode."""
+    if settings.get('split_manifest'):
+        return load_episode_splits(settings)
     tasks = {}
     for path in sorted(Path(settings['data_dir']).rglob('episode_*.npz')):
         tasks.setdefault(path.parent, []).append(path)
@@ -108,7 +113,9 @@ def encode_episode(raw, path, settings, vae, device, dino=None):
         raw[key] = torch.cat([encode(frames[i:i + 64]) for i in range(0, len(frames), 64)])  # VAE: the mean
         if cache is not None:
             cache.parent.mkdir(parents=True, exist_ok=True)
-            np.save(cache, raw[key].numpy())
+            with atomic_output(cache) as pending:
+                with pending.open('wb') as file:
+                    np.save(file, raw[key].numpy())
     return raw
 
 
@@ -244,22 +251,32 @@ def augment_history(history, settings):
     return history + level.view(-1, 1, 1, 1, 1) * torch.randn_like(history), level
 
 
-def run_epoch(model, loader, alpha_bars, device, settings, seed, optimizer=None, ema=None, ema_decay=0.0):
+def run_epoch(model, loader, alpha_bars, device, settings, seed, optimizer=None, ema=None, ema_decay=0.0,
+              max_batches=None):
     """One pass over a loader (training when an optimizer is given; validation noise is fixed).
     Returns the mean (total, frame, action, state) v-prediction losses."""
     training = optimizer is not None
     model.train(training)
+    world_only = settings.get('world_only', False)
+    bfloat16 = training and settings.get('bfloat16', False) and device.type == 'cuda'
     generator = None if training else torch.Generator(device=device).manual_seed(seed)
     totals, count = torch.zeros(4), 0
+    batch_count = len(loader) if max_batches is None else min(len(loader), max_batches)
     with torch.set_grad_enabled(training):
-        for batch in tqdm(loader, desc='train' if training else 'eval', unit='batch', leave=False,
+        for batch in tqdm(islice(loader, batch_count), total=batch_count, desc='train' if training else 'eval', unit='batch', leave=False,
                           disable=not sys.stderr.isatty()):
             batch = {key: value.to(device) for key, value in batch.items()}
             B = len(batch['z'])
             # Noise each target at its timestep; the model predicts v = sqrt(ab)*noise - sqrt(1-ab)*x0.
-            t_obs, t_act = sample_timesteps(B, len(alpha_bars), settings, device, generator)
-            noisy, targets = {}, {}
-            for key, t in (('z', t_obs), ('next_proprio', t_obs), ('actions', t_act)):
+            if world_only:
+                t_obs = torch.randint(len(alpha_bars), (B,), device=device, generator=generator)
+                t_act = torch.zeros_like(t_obs)
+                targets_by_time = (('z', t_obs), ('next_proprio', t_obs))
+            else:
+                t_obs, t_act = sample_timesteps(B, len(alpha_bars), settings, device, generator)
+                targets_by_time = (('z', t_obs), ('next_proprio', t_obs), ('actions', t_act))
+            noisy, targets = {'actions': batch['actions']}, {}
+            for key, t in targets_by_time:
                 x0 = batch[key]
                 ab = alpha_bars[t].view(-1, *([1] * (x0.dim() - 1)))
                 noise = torch.randn(x0.shape, device=device, generator=generator)
@@ -268,16 +285,20 @@ def run_epoch(model, loader, alpha_bars, device, settings, seed, optimizer=None,
             history, level = batch['history'], torch.zeros(B, device=device)
             if training:
                 history, level = augment_history(history, settings)
-            v_z, v_a, v_o = model(noisy['z'], noisy['actions'], noisy['next_proprio'], t_obs, t_act,
-                                  batch['text'], history, batch['past_actions'], batch['proprio'], level, batch.get('dino'))
+            with torch.autocast(device_type='cuda', dtype=torch.bfloat16) if bfloat16 else nullcontext():
+                v_z, v_a, v_o = model(noisy['z'], noisy['actions'], noisy['next_proprio'], t_obs, t_act,
+                                      batch['text'], history, batch['past_actions'], batch['proprio'], level, batch.get('dino'))
             # Losses, masked past the episode end.
             frames = batch['frame_mask']  # [B, F]
             per_frame = lambda v, t: ((v - t) ** 2).reshape(B, frames.shape[1], -1).mean(-1)
             frame_loss = (per_frame(v_z, targets['z']) * frames).sum() / frames.sum()
             state_loss = (per_frame(v_o, targets['next_proprio']) * frames).sum() / frames.sum()
-            mask = batch['action_mask'][..., None]
-            action_loss = ((v_a - targets['actions']) ** 2 * mask).sum() / (mask.sum() * v_a.shape[-1])
-            loss = frame_loss + settings['action_loss_weight'] * action_loss + settings['proprio_loss_weight'] * state_loss
+            loss = frame_loss + settings['proprio_loss_weight'] * state_loss
+            action_loss = torch.zeros_like(frame_loss)
+            if not world_only:
+                mask = batch['action_mask'][..., None]
+                action_loss = ((v_a - targets['actions']) ** 2 * mask).sum() / (mask.sum() * v_a.shape[-1])
+                loss = loss + settings['action_loss_weight'] * action_loss
             if not torch.isfinite(loss):
                 raise RuntimeError('Non-finite WAM loss')
             if training:
@@ -291,6 +312,32 @@ def run_epoch(model, loader, alpha_bars, device, settings, seed, optimizer=None,
             totals += torch.tensor([loss.item(), frame_loss.item(), action_loss.item(), state_loss.item()]) * B
             count += B
     return (totals / count).tolist()
+
+
+@torch.no_grad()
+def evaluate_world_rollouts(model, vae, data, dino, alpha_bars, settings, stats, seed):
+    """Score held-out autoregressive predictions in normalized latent space."""
+    model.eval()
+    history_len = data.history_len
+    horizon = settings['rollout_horizon']
+    candidates = [(e, start) for e, start in data.windows
+                  if 0 <= start <= len(data.episodes[e]['z']) - history_len - horizon]
+    if not candidates:
+        raise ValueError(f'Need validation episodes with at least {history_len + horizon} frames')
+    indices = np.linspace(0, len(candidates) - 1, min(settings['metric_windows'], len(candidates)), dtype=int)
+    starts = [candidates[index] for index in indices]
+    generator = torch.Generator(device=alpha_bars.device).manual_seed(seed)
+    frame_dino = None
+    if dino is not None:
+        mean, std = [value.to(alpha_bars.device) for value in stats['latent']]
+
+        def frame_dino(latent):
+            frames = vae.decoder(latent * std + mean).clamp(0, 1)
+            return dino((frames * 255).round().byte().permute(0, 2, 3, 1))
+
+    predictions, _ = world_rollout(model, data, starts, horizon, alpha_bars, settings['sample_steps'], generator, frame_dino)
+    target = torch.stack([data.episodes[e]['z'][s + history_len:s + history_len + horizon] for e, s in starts])
+    return F.mse_loss(predictions, target.to(predictions)).item()
 
 
 @torch.no_grad()
@@ -364,7 +411,7 @@ def build_model(model_config, init, ema_decay, device):
     the EMA continues from the checkpoint's sampling weights."""
     model = WAMDiT.from_config(model_config).to(device)
     if init:
-        load_pretrained(model, init['raw_model_state_dict'] or init['model_state_dict'])
+        load_pretrained(model, init.get('raw_model_state_dict') or init['model_state_dict'])
     ema = copy.deepcopy(model).eval().requires_grad_(False) if ema_decay > 0 else None
     if ema is not None and init:
         load_pretrained(ema, init['model_state_dict'])
@@ -374,17 +421,38 @@ def build_model(model_config, init, ema_decay, device):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--config', default=str(Path(__file__).with_name('config.yaml')))
-    parser.add_argument('--epochs', type=int)
+    parser.add_argument('--epochs', type=int, help='override the final epoch number, including completed epochs')
+    parser.add_argument('--resume', type=Path, help='continue from a WAM last.pt checkpoint')
+    parser.add_argument('--allow-train-expansion', action='store_true',
+                        help='with --resume, allow additional training episodes while keeping the held-out splits fixed')
     parser.add_argument('--device', help='cpu, cuda, etc.; auto-detected by default')
     parser.add_argument('--output-dir', type=Path)
     parser.add_argument('--max-batches', type=int, help='use at most ~N batches of windows per split (quick test)')
     args = parser.parse_args()
+    if args.max_batches is not None and args.max_batches <= 0:
+        parser.error('--max-batches must be positive')
+    if args.allow_train_expansion and not args.resume:
+        parser.error('--allow-train-expansion requires --resume')
     config = get_config(args.config)['wam']
     settings, model_config, diffusion = config['train'], config['model'], config['diffusion']
-    epochs = args.epochs or settings['epochs']
+    world_only = settings.get('world_only', False)
+    epochs = settings['epochs'] if args.epochs is None else args.epochs
+    if epochs <= 0:
+        parser.error('--epochs must be positive')
     seed = settings['seed']
     torch.manual_seed(seed)
     device = torch.device(args.device or ('cuda' if torch.cuda.is_available() else 'cpu'))
+    if settings.get('bfloat16') and (device.type != 'cuda' or not torch.cuda.is_bf16_supported()):
+        parser.error('bfloat16 training requires a CUDA device with BF16 support')
+    resume = None
+    if args.resume:
+        resume = torch.load(args.resume, map_location='cpu', weights_only=False)
+        if 'optimizer_state_dict' not in resume:
+            parser.error('--resume needs a full checkpoint such as last.pt')
+        if epochs <= resume['epoch']:
+            parser.error(f'--epochs must exceed the checkpoint epoch ({resume["epoch"]})')
+        if Path(resume['vae_checkpoint']).resolve() != Path(settings['vae_checkpoint']).resolve():
+            parser.error('--resume must use the VAE from the checkpoint')
     vae = load_vae(settings['vae_checkpoint'], device)
 
     # Data: split by episode, encode to latents, cut into windows.
@@ -392,8 +460,9 @@ def main():
     if not val_files:  # val_fraction 0: every episode trains; metrics are then monitored on training episodes
         val_files = train_files[::10]
         print('val_fraction is 0: training on all episodes; "val" metrics use a sample of training episodes (not held out)', flush=True)
-    instructions = torch.load(settings['instruction_embeddings'], weights_only=False)['embeddings']
-    model_config['text_dim'] = next(iter(instructions.values())).shape[0]
+    instruction_path = settings['instruction_embeddings']
+    if not instruction_path and not world_only:
+        parser.error('instruction_embeddings are required when training a policy')
     dino = DinoEncoder(model_config['dino_model'], device) if model_config.get('dino_model') else None
     if dino:
         model_config['dino_dim'] = dino.dim
@@ -402,13 +471,35 @@ def main():
     make = lambda files: WAMDataset(vae, files, settings, *shape, device, settings['start_padding'], max_windows, dino)
     print(f'Encoding episodes on {device} with the frozen VAE...', flush=True)
     train_data, val_data = make(train_files), make(val_files)
-    test_data = make(test_files) if test_files else None
+    test_data = make(test_files) if test_files and not world_only else None
+    if instruction_path:
+        instructions = torch.load(instruction_path, weights_only=False)['embeddings']
+    else:
+        instructions = {episode['prompt']: torch.zeros(16) for data in (train_data, val_data) for episode in data.episodes}
+    model_config['text_dim'] = next(iter(instructions.values())).shape[0]
 
     # Normalization: this data's statistics, or the init checkpoint's (fine-tuning).
-    stats = compute_stats(train_data, instructions)
-    init = torch.load(settings['init_checkpoint'], map_location='cpu', weights_only=False) if settings['init_checkpoint'] else None
-    if init and settings.get('keep_init_stats'):
-        stats = {**init['stats'], 'instructions': instructions}  # only the instruction table is this data's
+    init = resume
+    files = {'train_files': train_data.files, 'val_files': val_data.files, 'test_files': test_files}
+    if resume is not None:
+        if resume['config']['model'] != model_config or resume['config']['diffusion'] != diffusion:
+            parser.error('--resume must use the same WAM architecture and diffusion schedule')
+        for split, paths in files.items():
+            current = [Path(path).resolve() for path in paths]
+            previous = [Path(path).resolve() for path in resume[split]]
+            if split == 'train_files' and args.allow_train_expansion:
+                if not set(previous).issubset(current):
+                    parser.error('An expanded training split must include all previous training files')
+                print(f'Expanded training split: {len(previous)} to {len(current)} episode files', flush=True)
+            elif current != previous:
+                parser.error(f'--resume must use the same {split.replace("_", " ")}')
+        stats = resume['stats']
+    else:
+        stats = compute_stats(train_data, instructions)
+        if settings['init_checkpoint']:
+            init = torch.load(settings['init_checkpoint'], map_location='cpu', weights_only=False)
+            if settings.get('keep_init_stats'):
+                stats = {**init['stats'], 'instructions': instructions}
     normalize_datasets([d for d in (train_data, val_data, test_data) if d is not None], stats, settings)
     loader = lambda data, shuffle=False: DataLoader(data, batch_size=settings['batch_size'], shuffle=shuffle)
     train_loader, val_loader = loader(train_data, True), loader(val_data)
@@ -419,41 +510,63 @@ def main():
     # Model, EMA, optimizer and the diffusion schedule.
     ema_decay = settings['ema_decay']
     model, ema = build_model(model_config, init, ema_decay, device)
-    if init:
+    if resume is not None:
+        print(f'Resumed from {args.resume} at epoch {resume["epoch"]}', flush=True)
+    elif init:
         print(f"Initialized from {settings['init_checkpoint']} (epoch {init['epoch']})", flush=True)
+    else:
+        print(f'Starting from random weights (seed {seed})', flush=True)
     eval_model = ema if ema is not None else model
     params = {'wam': count_params(model), 'vae_frozen': count_params(vae)}
     print(f"WAM params: {params['wam']['total']:,}", flush=True)
     optimizer = torch.optim.AdamW(model.parameters(), lr=settings['lr'], weight_decay=settings['weight_decay'])
+    start_epoch, best_metric = 1, float('inf')
+    if resume is not None:
+        optimizer.load_state_dict(resume['optimizer_state_dict'])
+        start_epoch = resume['epoch'] + 1
+        if args.resume.resolve().parent == (args.output_dir or Path(settings['output_dir'])).resolve():
+            best_metric = resume.get('best_metric', best_metric)
+        if 'rng_state' in resume:
+            torch.set_rng_state(resume['rng_state'])
+        if device.type == 'cuda' and 'cuda_rng_state' in resume:
+            torch.cuda.set_rng_state(resume['cuda_rng_state'], device)
+        del resume, init
     betas = torch.linspace(diffusion['beta_start'], diffusion['beta_end'], diffusion['num_timesteps'], device=device)
     alpha_bars = torch.cumprod(1 - betas, dim=0)
 
     output_dir = args.output_dir or Path(settings['output_dir'])
     output_dir.mkdir(parents=True, exist_ok=True)
-    best_metric, started = float('inf'), time.time()
+    started = time.time()
     names = ('total', 'frame', 'action', 'proprio')
     with SummaryWriter(str(output_dir / 'tensorboard' / datetime.now().strftime('%Y%m%d-%H%M%S'))) as writer:
         write_run_info(output_dir, args.config, params, writer)
-        for epoch in range(1, epochs + 1):
-            losses = {'train': run_epoch(model, train_loader, alpha_bars, device, settings, seed, optimizer, ema, ema_decay),
-                      'val': run_epoch(eval_model, val_loader, alpha_bars, device, settings, seed)}
+        for epoch in range(start_epoch, epochs + 1):
+            losses = {'train': run_epoch(model, train_loader, alpha_bars, device, settings, seed, optimizer, ema, ema_decay,
+                                         max_batches=args.max_batches),
+                      'val': run_epoch(eval_model, val_loader, alpha_bars, device, settings, seed, max_batches=args.max_batches)}
             if test_loader:
-                losses['test'] = run_epoch(eval_model, test_loader, alpha_bars, device, settings, seed)
+                losses['test'] = run_epoch(eval_model, test_loader, alpha_bars, device, settings, seed, max_batches=args.max_batches)
             for split, values in losses.items():
                 for name, value in zip(names, values):
                     writer.add_scalar(f'v_mse_{name}/{split}', value, epoch)
             message = f'Epoch {epoch}/{epochs} | ' + ' | '.join(
                 f'{split} ' + ' '.join(f'{n}={v:.4f}' for n, v in zip(names, values)) for split, values in losses.items())
 
-            results = None
+            metric = None
             if epoch % settings['preview_every'] == 0 or epoch == epochs:
-                results = evaluate_modes(eval_model, vae, val_data, alpha_bars, settings, stats, seed, writer, epoch,
-                                         output_dir / 'predictions_val.png', device, 'eval_val')
-                message += f" | val policy action MSE {results['action_mse_raw/policy']:.5f}"
-                if test_data:
-                    test_results = evaluate_modes(eval_model, vae, test_data, alpha_bars, settings, stats, seed, writer,
-                                                  epoch, output_dir / 'predictions_test.png', device, 'eval_test')
-                    message += f" | test {test_results['action_mse_raw/policy']:.5f}"
+                if world_only:
+                    metric = evaluate_world_rollouts(eval_model, vae, val_data, dino, alpha_bars, settings, stats, seed)
+                    writer.add_scalar('eval_val/world_rollout_latent_mse', metric, epoch)
+                    message += f' | val rollout latent MSE {metric:.5f}'
+                else:
+                    results = evaluate_modes(eval_model, vae, val_data, alpha_bars, settings, stats, seed, writer, epoch,
+                                             output_dir / 'predictions_val.png', device, 'eval_val')
+                    metric = results['action_mse_raw/policy']
+                    message += f' | val policy action MSE {metric:.5f}'
+                    if test_data:
+                        test_results = evaluate_modes(eval_model, vae, test_data, alpha_bars, settings, stats, seed, writer,
+                                                      epoch, output_dir / 'predictions_test.png', device, 'eval_test')
+                        message += f" | test {test_results['action_mse_raw/policy']:.5f}"
             print(message, flush=True)
 
             checkpoint = {
@@ -461,16 +574,23 @@ def main():
                 'raw_model_state_dict': model.state_dict() if ema is not None else None,
                 'optimizer_state_dict': optimizer.state_dict(), 'stats': stats, 'betas': betas.cpu(),
                 'vae_checkpoint': str(Path(settings['vae_checkpoint']).resolve()),
-                'train_files': train_data.files, 'val_files': val_data.files, 'test_files': test_files,
+                **files,
                 'test_tasks': sorted(settings['test_tasks'] or []), 'params': params,
             }
-            torch.save(checkpoint, output_dir / 'last.pt')
             if settings['save_every'] and epoch % settings['save_every'] == 0:  # small EMA-only snapshot
-                torch.save({k: v for k, v in checkpoint.items() if k not in ('optimizer_state_dict', 'raw_model_state_dict')},
-                           output_dir / f'epoch_{epoch:03d}.pt')
-            if results and results['action_mse_raw/policy'] < best_metric:
-                best_metric = results['action_mse_raw/policy']
-                torch.save({**checkpoint, 'best_metric': best_metric}, output_dir / 'best.pt')
+                save_checkpoint({k: v for k, v in checkpoint.items() if k not in ('optimizer_state_dict', 'raw_model_state_dict')},
+                                output_dir / f'epoch_{epoch:03d}.pt')
+            if metric is not None and metric < best_metric:
+                best_metric = metric
+                best = {**checkpoint, 'best_metric': best_metric}
+                if world_only:
+                    best.pop('optimizer_state_dict')
+                    best.pop('raw_model_state_dict')
+                save_checkpoint(best, output_dir / 'best.pt')
+            checkpoint.update(best_metric=best_metric, rng_state=torch.get_rng_state())
+            if device.type == 'cuda':
+                checkpoint['cuda_rng_state'] = torch.cuda.get_rng_state(device)
+            save_checkpoint(checkpoint, output_dir / 'last.pt')
             writer.flush()
             if settings['max_hours'] and (time.time() - started) / 3600 >= settings['max_hours']:
                 print(f"Stopping after epoch {epoch}: reached the {settings['max_hours']} h budget", flush=True)

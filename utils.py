@@ -1,11 +1,13 @@
 # A script for various utility functions and classes
 
+from contextlib import contextmanager
 from datetime import datetime
 import json
 from pathlib import Path
 import random
 import subprocess
 import sys
+from tempfile import NamedTemporaryFile
 
 import numpy as np
 import yaml
@@ -67,4 +69,38 @@ def split_episodes(files, fraction, seed):
     random.Random(seed).shuffle(files)
     val_count = min(len(files) - 1, max(1, int(len(files) * fraction)))
     return files[val_count:], files[:val_count]
+
+
+def load_episode_splits(settings):
+    """Load explicit episode lists with paths relative to the configured data directory."""
+    manifest = Path(settings['split_manifest'])
+    data_dir = Path(settings['data_dir'])
+    entries = json.loads(manifest.read_text())
+    splits = tuple([data_dir / entry for entry in entries[name]] for name in ('train', 'val', 'test'))
+    files = [path.resolve() for split in splits for path in split]
+    if not splits[0] or not splits[1] or len(set(files)) != len(files):
+        raise ValueError(f'{manifest}: need distinct paths with nonempty train and validation splits')
+    missing = [path for path in files if not path.is_file()]
+    if missing:
+        raise FileNotFoundError(f'{manifest}: missing episode {missing[0]}')
+    return splits
+
+
+@contextmanager
+def atomic_output(path):
+    """Publish a completed file without exposing an in-progress write to readers."""
+    with NamedTemporaryFile(dir=path.parent, prefix=f'.{path.name}.', suffix='.tmp', delete=False) as file:
+        pending = Path(file.name)
+    try:
+        yield pending
+        pending.replace(path)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def save_checkpoint(checkpoint, path):
+    import torch
+
+    with atomic_output(path) as pending:
+        torch.save(checkpoint, pending)
 

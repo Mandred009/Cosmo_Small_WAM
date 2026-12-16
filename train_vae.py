@@ -15,7 +15,7 @@ from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 
 from vae_model import build_vae
-from utils import get_config, count_params, write_run_info, split_episodes
+from utils import count_params, get_config, load_episode_splits, save_checkpoint, split_episodes, write_run_info
 
 
 class FrameDataset(Dataset):
@@ -25,7 +25,12 @@ class FrameDataset(Dataset):
         # parallel (decompression releases the GIL), so memory never holds two copies.
         def count(path):
             with zipfile.ZipFile(path) as archive, archive.open(f'{camera}.npy') as handle:
-                shape = np.lib.format._read_array_header(handle, np.lib.format.read_magic(handle))[0]
+                version = np.lib.format.read_magic(handle)
+                if version == (1, 0):
+                    shape, _, _ = np.lib.format.read_array_header_1_0(handle)
+                else:
+                    # Versions 2 and 3 share the header layout. Camera array metadata is ASCII.
+                    shape, _, _ = np.lib.format.read_array_header_2_0(handle)
             return len(range(0, shape[0], stride)), shape[1:]
         counts = [count(path) for path in files]
         offsets = np.cumsum([0] + [n for n, _ in counts])
@@ -96,7 +101,8 @@ def save_reconstructions(model, images, device, path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', default=str(Path(__file__).with_name('config.yaml')))
-    parser.add_argument('--epochs', type=int, help='override config epochs')
+    parser.add_argument('--epochs', type=int, help='override the final epoch number, including completed epochs')
+    parser.add_argument('--resume', type=Path, help='continue from a VAE last.pt checkpoint')
     parser.add_argument('--device', help='cpu, cuda, etc.; default: auto-detect')
     parser.add_argument('--output-dir', type=Path)
     parser.add_argument('--max-batches', type=int, help='limit batches per epoch for a quick test')
@@ -121,7 +127,9 @@ def main():
     fraction = settings.get('val_fraction', 0.2)
     if not 0 < fraction < 1:
         parser.error('val_fraction must be between 0 and 1')
-    if settings.get('val_dir'):
+    if settings.get('split_manifest'):
+        train_files, val_files, _ = load_episode_splits(settings)
+    elif settings.get('val_dir'):
         # Validate on val_dir's held-out episodes (the split train_wm.py makes there) and
         # train on every other episode under data_dir, so the VAE never sees them.
         val_files = split_episodes(Path(settings['val_dir']).rglob('episode_*.npz'), fraction, seed)[1]
@@ -151,13 +159,31 @@ def main():
     optimizer = torch.optim.AdamW(model.parameters(), lr=settings['lr'])
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, mode='min', factor=0.5, patience=3)
+    start_epoch, best_loss = 1, float('inf')
+    if args.resume:
+        previous = torch.load(args.resume, map_location='cpu', weights_only=True)
+        if previous['config']['model'] != model_config:
+            parser.error('The resume checkpoint must use the configured VAE architecture')
+        if 'optimizer_state_dict' not in previous or 'scheduler_state_dict' not in previous:
+            parser.error('--resume needs a full checkpoint such as last.pt')
+        start_epoch = previous['epoch'] + 1
+        if start_epoch > epochs:
+            parser.error(f'--epochs must exceed the checkpoint epoch ({start_epoch - 1})')
+        model.load_state_dict(previous['model_state_dict'])
+        optimizer.load_state_dict(previous['optimizer_state_dict'])
+        scheduler.load_state_dict(previous['scheduler_state_dict'])
+        if args.resume.resolve().parent == output_dir.resolve() and (output_dir / 'best.pt').exists():
+            best_loss = torch.load(output_dir / 'best.pt', map_location='cpu', weights_only=True)['val_loss']
+        print(f'Resumed from {args.resume} at epoch {start_epoch - 1} | lr={optimizer.param_groups[0]["lr"]:.2e}',
+              flush=True)
+        del previous
     beta = settings['beta']
-    preview_images = next(iter(val_loader))
-    # Four fixed training frames spread across the training set.
-    train_preview = torch.stack([train_data[i] for i in
-                                 torch.linspace(0, len(train_data) - 1, 4).long().tolist()])
+    # Sample fixed preview frames across each split, including different parts of a rollout.
+    preview_images, train_preview = (
+        torch.stack([data[i] for i in torch.linspace(0, len(data) - 1, 4).long().tolist()])
+        for data in (val_data, train_data)
+    )
     params = count_params(model)
-    best_loss = float('inf')
     print(f'Device: {device}; train: {len(train_files)} episodes, {len(train_data)} frames (stride {stride}); '
           f'validation: {len(val_files)} episodes, {len(val_data)} frames', flush=True)
     print(f"Model params: {params}")
@@ -166,7 +192,7 @@ def main():
     # The context manager flushes and closes the writer even if training fails.
     with SummaryWriter(log_dir=str(log_dir)) as writer:
         write_run_info(output_dir, args.config, params, writer)
-        for epoch in range(1, epochs + 1):
+        for epoch in range(start_epoch, epochs + 1):
             train_loss, train_mse, train_kl = run_epoch(
                 model, train_loader, device, beta, optimizer, args.max_batches)
             val_loss, val_mse, val_kl = run_epoch(
@@ -190,10 +216,14 @@ def main():
                 'train_files': [str(path) for path in train_files],
                 'val_files': [str(path) for path in val_files],
             }
-            torch.save(checkpoint, output_dir / 'last.pt')
+            save_checkpoint(checkpoint, output_dir / 'last.pt')
             if val_loss < best_loss:
                 best_loss = val_loss
-                torch.save(checkpoint, output_dir / 'best.pt')
+                best = checkpoint
+                if settings.get('compact_best'):
+                    best = {key: checkpoint[key] for key in ('epoch', 'config', 'model_state_dict', 'val_loss',
+                                                              'train_files', 'val_files')}
+                save_checkpoint(best, output_dir / 'best.pt')
             grid = save_reconstructions(model, preview_images, device, output_dir / 'reconstructions.png')
             writer.add_image('validation/original_left_reconstruction_right', grid, epoch)
             grid = save_reconstructions(model, train_preview, device, output_dir / 'reconstructions_train.png')

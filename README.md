@@ -111,6 +111,8 @@ Headless rendering uses EGL (`MUJOCO_GL=egl`, set by the scripts).
 | `dino.py` | Optional frozen DINOv2 features of the current frame (`wam.model.dino_model`) |
 | `train_wam.py` | WAM training: dataset, losses, per-epoch sampled metrics, checkpoints |
 | `convert_libero.py` | LIBERO demos (`physical-intelligence/libero` on the Hugging Face Hub) → episode files |
+| `convert_doomshift.py` | DoomShift Arena 2 recordings → episode files and fixed train, validation, and test splits |
+| `play_doom.py`, `play_wam.py` | Play a bundled ViZDoom scenario or control the trained DoomShift world model |
 | `download_wrist_data.py`, `convert_lerobot.py` | LeRobot datasets (v2.1 and v3.0; community SO-100/101 data or your own recordings) → episode files |
 | `embed_instructions.py` | Instruction embeddings (frozen Qwen2.5-0.5B-Instruct) for language conditioning |
 | `eval_wam.py` | Offline evaluation: world-model rollouts and policy action error on validation episodes |
@@ -246,6 +248,51 @@ seq 0 39 | xargs -P 10 -I{} .venv-libero/bin/python convert_libero.py --task {} 
 
 `eval_*` and `benchmark_sim.py` expect the WAM checkpoint at `<run>/wam/best.pt`; set
 `wam.train.output_dir` to `<run>/wam`. Quick checks: `--epochs 1 --max-batches 5` on either trainer.
+
+## DoomShift workflow
+
+`play_doom.py` opens a ViZDoom scenario menu with Freedoom graphics. Run it from the repo root.
+
+```bash
+uv run play_doom.py
+```
+
+To reproduce the 100-epoch DoomShift world model, use the Python 3.12 environment from Setup.
+The 50- and 100-epoch configs use CUDA BF16. The converter verifies the source episodes against
+the dataset index, writes compressed episode files, and deletes each staged Parquet after conversion.
+The training set grows from 8 to 18 to 28 Arena 2 recordings, using the same two validation and two
+test recordings throughout. Training data, latent caches, and checkpoints live in ignored local folders.
+[DoomShift dataset](https://huggingface.co/datasets/RohanNaga/doom-dense-arnold)
+
+```bash
+.venv/bin/python convert_doomshift.py
+.venv/bin/python train_vae.py --config config_doomshift.yaml
+
+.venv/bin/python convert_doomshift.py --extra-train-episodes 10
+.venv/bin/python train_vae.py --config config_doomshift_vae_extended.yaml \
+    --resume runs/doomshift_arena2/vae/last.pt
+.venv/bin/python train_wam.py --config config_doomshift_wam_extended.yaml --device cuda
+
+.venv/bin/python convert_doomshift.py --extra-train-episodes 20
+.venv/bin/python train_wam.py --config config_doomshift_wam_100.yaml --device cuda \
+    --resume runs/doomshift_arena2_wam_extended/wam/last.pt --allow-train-expansion
+```
+
+The WAM trains on predicting the next frame and state given recorded controls. `--resume`
+continues from `last.pt` with the saved optimizer, EMA weights, and normalization. To resume an
+interrupted 100-epoch run, use its own `runs/doomshift_arena2_wam_100/wam/last.pt`.
+
+```bash
+.venv/bin/python eval_wam.py runs/doomshift_arena2_wam_100 --split test --horizon 32 \
+    --starts 32 128 256 512 768 1024 --batch-size 16 --replay-fps 10
+.venv/bin/python play_wam.py
+```
+
+The evaluator writes rollout metrics, plots, and replays under `wam/eval_test`. The player starts
+from a short held-out recording, then generates frames and states from keyboard input. Use WASD
+to move, Left/Right to turn, Space or left click to fire, Enter to reset, N to switch scenes, and Esc
+to quit. Releasing the controls pauses generation. Add `--sample-steps 5` for a faster preview, or
+pass a different DoomShift run directory as the first argument.
 
 ## SO-100/101 wrist-camera workflow
 

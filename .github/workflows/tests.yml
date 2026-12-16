@@ -31,7 +31,8 @@ jobs:
       - name: Every script starts
         run: |
           for script in train_vae train_wam eval_wam convert_lerobot convert_libero download_wrist_data \
-              embed_instructions export_model run_so101 eval_sim benchmark_sim eval_dream; do
+              embed_instructions export_model run_so101 eval_sim benchmark_sim eval_dream \
+              convert_doomshift play_doom play_wam; do
             python "$script.py" --help > /dev/null || { echo "::error::$script.py --help failed"; exit 1; }
           done
 

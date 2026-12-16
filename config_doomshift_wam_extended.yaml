@@ -1,0 +1,52 @@
+# Train a fresh world model on 18 Arena 2 episodes with the improved VAE frozen.
+# Prepare the split with convert_doomshift.py --extra-train-episodes 10.
+wam:
+  model:
+    d_model: 512
+    heads: 8
+    no_dit_blocks: 10
+    dropout: 0.0
+    in_channels_z: 64
+    patch_size: 2
+    seq_len: 16
+    history_len: 8
+    frame_chunk: 1
+    action_chunk: 1
+    no_actions: 19
+    obs_len: 6
+  diffusion:
+    num_timesteps: 1000
+    beta_start: 1.0e-4
+    beta_end: 0.02
+  train:
+    data_dir: data/doomshift
+    split_manifest: data/doomshift/splits_train18.json
+    camera: doom_rgb
+    proprio_source: state
+    relative_actions: false
+    pad_action: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    instruction_embeddings: null
+    test_tasks: []
+    vae_checkpoint: runs/doomshift_arena2_vae_extended/best.pt
+    init_checkpoint: null
+    keep_init_stats: false
+    output_dir: runs/doomshift_arena2_wam_extended/wam
+    latent_cache: data/doomshift/latents
+    world_only: true
+    lr: 1.0e-4
+    weight_decay: 0.01
+    batch_size: 64
+    bfloat16: true
+    epochs: 50
+    max_hours: null
+    seed: 42
+    ema_decay: 0.999
+    history_noise_max: 0.7
+    history_dropout: 0.2
+    start_padding: true
+    proprio_loss_weight: 0.25
+    sample_steps: 10
+    metric_windows: 8
+    rollout_horizon: 16
+    preview_every: 2
+    save_every: null
